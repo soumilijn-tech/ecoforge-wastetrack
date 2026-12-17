@@ -1,0 +1,325 @@
+"""Section 3: Waste Recording (Mobile-Responsive Form, SQLite Storage & Simulated Offline Queue)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Callable
+
+import streamlit as st
+
+from config import (
+    HIGH_WEIGHT_WARNING_KG,
+    MAX_SINGLE_WEIGHT_KG,
+    SHIFTS,
+    STORAGE_DESTINATIONS,
+    WASTE_CATEGORIES,
+)
+from db import (
+    clear_synced_queue_history,
+    enqueue_offline_record,
+    insert_waste_record,
+    list_collection_points,
+    list_pending_sync,
+    sync_pending_records,
+)
+
+
+def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
+    """Render Section 3: Waste Recording and Simulated Offline Queue."""
+    st.subheader("3. Waste Recording")
+    st.caption(
+        "Complete mobile-ready waste recording with collection timestamp, department, "
+        "production stage, and storage/handling destination."
+    )
+
+    is_offline = bool(st.session_state.get("offline_mode", False))
+    if is_offline:
+        st.warning(
+            "**SIMULATED OFFLINE MODE ACTIVE (Prototype):** Connectivity to central SQLite storage is paused. "
+            "New submissions will enter the **simulated pending-record queue** instead of `waste_records`. "
+            "*(Prototype note: This Streamlit toggle simulates an offline queue inside the app; "
+            "it is distinct from genuine browser Service Worker / IndexedDB offline storage.)*"
+        )
+    else:
+        st.success(
+            "**ONLINE MODE:** Validated submissions are written directly to SQLite storage (`waste_records`)."
+        )
+
+    points = list_collection_points()
+    scanned = st.session_state.get("scanned_point")
+    weighed = st.session_state.get("weighed_payload")
+
+    if not scanned:
+        st.info(
+            "Tip: Normally you reach this step via Step 1 (QR Code Scanner) and Step 2 (Waste Weighing). "
+            "You can still select a registered point below or return to Step 1."
+        )
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("← Go to Step 1: QR Code Scanner", use_container_width=True):
+                navigate_to("QR Code Scanner")
+        with col_b:
+            if st.button("Go to Step 2: Waste Weighing", use_container_width=True):
+                navigate_to("Waste Weighing")
+
+    point_options = {
+        f"{p['qr_id']} | {p['city']} | {p['collection_point_name']}": p for p in points
+    }
+    default_label = next(iter(point_options.keys()))
+    if scanned:
+        for lbl, pt in point_options.items():
+            if pt["qr_id"] == scanned["qr_id"]:
+                default_label = lbl
+                break
+        if st.session_state.get("_last_synced_qr_for_recording") != scanned["qr_id"]:
+            st.session_state["recording_point_select"] = default_label
+            st.session_state["_last_synced_qr_for_recording"] = scanned["qr_id"]
+
+    selected_label = st.selectbox(
+        "Collection Point (QR Verified)",
+        options=list(point_options.keys()),
+        index=list(point_options.keys()).index(default_label),
+        key="recording_point_select",
+    )
+    active_point = point_options[selected_label]
+
+    if "draft_tx_id" not in st.session_state:
+        st.session_state["draft_tx_id"] = str(uuid.uuid4())
+
+    default_category = (
+        weighed["waste_category"]
+        if weighed and weighed.get("qr_id") == active_point["qr_id"]
+        else active_point["default_waste_category"]
+    )
+    if default_category not in WASTE_CATEGORIES:
+        default_category = WASTE_CATEGORIES[0]
+
+    default_weight = (
+        float(weighed["measured_weight_kg"])
+        if weighed and weighed.get("qr_id") == active_point["qr_id"]
+        else 0.0
+    )
+
+    if default_weight > HIGH_WEIGHT_WARNING_KG:
+        st.warning(
+            f"High single-entry weight ({default_weight:.2f} kg) carried from Step 2. "
+            "Please verify tare weight on the scale before submitting."
+        )
+
+    dept_options = sorted({p["department"] for p in points})
+    stage_options = sorted({p["production_stage"] for p in points})
+
+    with st.form("waste_recording_form"):
+        c1, c2 = st.columns(2, gap="medium")
+        with c1:
+            waste_category = st.selectbox(
+                "Waste Category",
+                options=WASTE_CATEGORIES,
+                index=WASTE_CATEGORIES.index(default_category),
+            )
+            department = st.selectbox(
+                "Department",
+                options=dept_options,
+                index=dept_options.index(active_point["department"]),
+            )
+            collection_date = st.date_input(
+                "Collection Date",
+                value=datetime.now().date(),
+            )
+            storage_idx = (
+                STORAGE_DESTINATIONS.index(active_point["default_storage_destination"])
+                if active_point["default_storage_destination"] in STORAGE_DESTINATIONS
+                else 0
+            )
+            storage_destination = st.selectbox(
+                "Storage / Handling Destination",
+                options=STORAGE_DESTINATIONS,
+                index=storage_idx,
+            )
+
+        with c2:
+            measured_weight = st.number_input(
+                "Actual Measured Weight (kg)",
+                min_value=0.0,
+                max_value=float(MAX_SINGLE_WEIGHT_KG),
+                value=default_weight,
+                step=0.5,
+                format="%.2f",
+            )
+            production_stage = st.selectbox(
+                "Production Stage",
+                options=stage_options,
+                index=stage_options.index(active_point["production_stage"]),
+            )
+            collection_time = st.time_input(
+                "Collection Time",
+                value=datetime.now().time().replace(second=0, microsecond=0),
+            )
+            shift = st.selectbox("Mill Shift", options=SHIFTS)
+
+        c3, c4 = st.columns(2, gap="medium")
+        with c3:
+            operator_name = st.text_input(
+                "Operator / Recorder Name",
+                value="[Demo] Floor Operator",
+            )
+        with c4:
+            notes = st.text_input(
+                "Notes (Optional)",
+                placeholder="e.g., Moisture checked, bundled for fibre recovery",
+            )
+
+        submit_label = (
+            "Queue Record (Simulated Offline)"
+            if is_offline
+            else "Submit & Save Waste Record to SQLite"
+        )
+        submitted = st.form_submit_button(
+            submit_label,
+            type="primary",
+            use_container_width=True,
+        )
+
+    if submitted:
+        if measured_weight <= 0:
+            st.error("Actual measured weight must be greater than 0.00 kg.")
+        elif not operator_name.strip():
+            st.error("Operator / Recorder name is required.")
+        else:
+            collected_at = f"{collection_date.isoformat()} {collection_time.strftime('%H:%M')}"
+            record_payload = {
+                "client_tx_id": st.session_state["draft_tx_id"],
+                "qr_id": active_point["qr_id"],
+                "mill_name": active_point["mill_name"],
+                "city": active_point["city"],
+                "collection_point_name": active_point["collection_point_name"],
+                "department": department,
+                "production_stage": production_stage,
+                "waste_category": waste_category,
+                "measured_weight_kg": round(float(measured_weight), 2),
+                "collected_at": collected_at,
+                "storage_destination": storage_destination,
+                "operator_name": operator_name.strip(),
+                "shift": shift,
+                "notes": notes.strip(),
+                "record_source": "LIVE_ENTRY",
+            }
+
+            if is_offline:
+                ok, result = enqueue_offline_record(record_payload)
+                if ok:
+                    st.session_state["last_submission_receipt"] = {
+                        "mode": "OFFLINE_QUEUED",
+                        "tx_id": result,
+                        "qr_id": active_point["qr_id"],
+                        "weight": record_payload["measured_weight_kg"],
+                        "category": waste_category,
+                    }
+                    st.session_state["draft_tx_id"] = str(uuid.uuid4())
+                    st.session_state.pop("weighed_payload", None)
+                    st.rerun()
+                else:
+                    st.warning(result)
+            else:
+                ok, status, created = insert_waste_record(record_payload)
+                if ok and created:
+                    st.session_state["last_submission_receipt"] = {
+                        "mode": "ONLINE_SAVED",
+                        "record_code": created["record_code"],
+                        "tx_id": created["client_tx_id"],
+                        "qr_id": created["qr_id"],
+                        "weight": created["measured_weight_kg"],
+                        "category": created["waste_category"],
+                    }
+                    st.session_state["draft_tx_id"] = str(uuid.uuid4())
+                    st.session_state.pop("weighed_payload", None)
+                    st.rerun()
+                elif status == "DUPLICATE":
+                    st.warning(
+                        "Duplicate submission prevented: this transaction ID is already saved in SQLite."
+                    )
+                else:
+                    st.error(status)
+
+    receipt = st.session_state.get("last_submission_receipt")
+    if receipt:
+        if receipt["mode"] == "ONLINE_SAVED":
+            st.success(
+                f"Saved to SQLite! Record ID: **{receipt['record_code']}** | "
+                f"{receipt['qr_id']} | {receipt['category']} | **{receipt['weight']:.2f} kg**"
+            )
+        else:
+            st.info(
+                f"Queued in Simulated Offline Queue (`tx={receipt['tx_id'][:8]}...`) | "
+                f"{receipt['qr_id']} | {receipt['category']} | **{receipt['weight']:.2f} kg**"
+            )
+        nav1, nav2 = st.columns(2)
+        with nav1:
+            if st.button("View in Step 4: Waste Records →", use_container_width=True):
+                navigate_to("Waste Records")
+        with nav2:
+            if st.button("Open Step 5: Supervisor Dashboard →", use_container_width=True):
+                navigate_to("Supervisor Dashboard")
+
+    st.divider()
+    st.markdown("#### Unexpected Situation: Simulated Pending-Record Queue & Sync")
+    pending_items = list_pending_sync(status_filter="PENDING")
+    all_queue = list_pending_sync(status_filter=None)
+
+    q_col1, q_col2, q_col3 = st.columns(3)
+    q_col1.metric("Pending Offline Records", len(pending_items))
+    q_col2.metric(
+        "Synced From Queue",
+        sum(1 for item in all_queue if item["sync_status"] == "SYNCED"),
+    )
+    q_col3.metric(
+        "Duplicates Prevented",
+        sum(1 for item in all_queue if item["sync_status"] == "DUPLICATE_SKIPPED"),
+    )
+
+    if pending_items:
+        for item in pending_items:
+            p = item["payload"]
+            st.markdown(
+                f"- **PENDING** `{item['client_tx_id'][:8]}...` | **{p['qr_id']}** ({p['city']}) | "
+                f"{p['waste_category']} — **{p['measured_weight_kg']} kg** | Queued at `{item['queued_at']}`"
+            )
+
+        sync_col, dup_col = st.columns(2)
+        with sync_col:
+            if is_offline:
+                st.button(
+                    "Sync Pending Records (Switch to Online in Sidebar First)",
+                    disabled=True,
+                    use_container_width=True,
+                )
+            else:
+                if st.button(
+                    "Sync Pending Records to SQLite Now",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    summary = sync_pending_records()
+                    st.success(
+                        f"Sync complete: {summary['synced']} synced, "
+                        f"{summary['duplicates_prevented']} duplicates prevented, "
+                        f"{summary['remaining_pending']} remaining."
+                    )
+                    st.rerun()
+        with dup_col:
+            if st.button(
+                "Test Duplicate Queue Prevention",
+                use_container_width=True,
+                help="Attempts to re-queue the first pending item using the same client_tx_id.",
+            ):
+                ok, msg = enqueue_offline_record(pending_items[0]["payload"])
+                if not ok:
+                    st.info(f"Duplicate prevention verified: {msg}")
+    else:
+        st.caption("No records waiting in the simulated pending queue.")
+
+    if all_queue and not pending_items:
+        if st.button("Clear Completed Sync Log"):
+            clear_synced_queue_history()
+            st.rerun()
