@@ -25,59 +25,120 @@ WORKFLOW_SECTIONS = [
 ]
 
 WASTE_CATEGORIES = [
-    "Short Jute Fibres",
     "Jute Caddies",
+    "Short Jute Fibres",
     "Broken Yarn",
-    "Fabric Cuttings",
-    "Rejected Products",
+    "Gunny Cuttings",
+    "Dust and Fine Waste",
+    "Reusable Jute Waste",
 ]
 
 CATEGORY_ALIASES = {
     "Short Fibres": "Short Jute Fibres",
+    "Fabric Cuttings": "Gunny Cuttings",
+    "Rejected Products": "Dust and Fine Waste",
 }
 
 WASTE_CATEGORY_META = {
-    "Short Jute Fibres": {
-        "color": "#1B5E20",
-        "bg": "#E8F5E9",
-        "border": "#81C784",
-        "recovery_stream": "Recyclable",
-        "handling_hint": "Fibre recovery & re-carding",
-    },
     "Jute Caddies": {
+        "zone_name": "Yellow",
+        "zone_icon": "🟡",
         "color": "#B45309",
         "bg": "#FEF3C7",
         "border": "#F59E0B",
         "recovery_stream": "Recyclable",
-        "handling_hint": "Briquetting, boiler fuel or felt pulp",
+        "handling_hint": "Coarse loom-floor fluff & droppings routed to briquetting, boiler fuel, or felt pulp.",
+    },
+    "Short Jute Fibres": {
+        "zone_name": "Green",
+        "zone_icon": "🟢",
+        "color": "#15803D",
+        "bg": "#DCFCE7",
+        "border": "#4ADE80",
+        "recovery_stream": "Recyclable",
+        "handling_hint": "Short fibres shed during batching/carding; collected for fibre recovery & re-carding.",
     },
     "Broken Yarn": {
+        "zone_name": "Blue",
+        "zone_icon": "🔵",
         "color": "#0369A1",
         "bg": "#E0F2FE",
         "border": "#38BDF8",
         "recovery_stream": "Reusable",
-        "handling_hint": "Direct re-spinning / weft reuse",
+        "handling_hint": "Torn warp/weft yarn from spinning & winding frames routed for direct re-spinning.",
     },
-    "Fabric Cuttings": {
-        "color": "#0F766E",
-        "bg": "#CCFBF1",
-        "border": "#2DD4BF",
+    "Gunny Cuttings": {
+        "zone_name": "Blue",
+        "zone_icon": "🔵",
+        "color": "#1D4ED8",
+        "bg": "#DBEAFE",
+        "border": "#60A5FA",
         "recovery_stream": "Reusable",
-        "handling_hint": "Secondary sacking, patches & craft reuse",
+        "handling_hint": "Clean hessian & gunny fabric trimmings reused for bag patching, straps, or pulp.",
     },
-    "Rejected Products": {
+    "Dust and Fine Waste": {
+        "zone_name": "Red",
+        "zone_icon": "🔴",
         "color": "#B91C1C",
         "bg": "#FEE2E2",
         "border": "#F87171",
         "recovery_stream": "Non-Reusable",
-        "handling_hint": "Quality hold / scrap disposal unless downgraded",
+        "handling_hint": "Fine particulate dust & contaminated mill sweepings isolated in sealed red containment bins.",
+    },
+    "Reusable Jute Waste": {
+        "zone_name": "Green",
+        "zone_icon": "🟢",
+        "color": "#166534",
+        "bg": "#ECFDF5",
+        "border": "#34D399",
+        "recovery_stream": "Reusable",
+        "handling_hint": "Clean, uncontaminated jute strands & usable bale offcuts for direct factory reuse.",
     },
 }
+
+SEGREGATION_ZONES = [
+    {
+        "zone": "Green",
+        "icon": "🟢",
+        "color": "#15803D",
+        "bg": "#DCFCE7",
+        "border": "#4ADE80",
+        "categories": "Short Jute Fibres, Reusable Jute Waste",
+        "description": "Clean recoverable fibres & reusable jute strands for direct factory reuse or re-carding.",
+    },
+    {
+        "zone": "Blue",
+        "icon": "🔵",
+        "color": "#0369A1",
+        "bg": "#E0F2FE",
+        "border": "#38BDF8",
+        "categories": "Broken Yarn, Gunny Cuttings",
+        "description": "Clean yarn and woven gunny trimmings routed to re-spinning, patching, or secondary bags.",
+    },
+    {
+        "zone": "Yellow",
+        "icon": "🟡",
+        "color": "#B45309",
+        "bg": "#FEF3C7",
+        "border": "#F59E0B",
+        "categories": "Jute Caddies",
+        "description": "Coarse entangled loom waste directed to secondary processing, felt, or biomass briquetting.",
+    },
+    {
+        "zone": "Red",
+        "icon": "🔴",
+        "color": "#B91C1C",
+        "bg": "#FEE2E2",
+        "border": "#F87171",
+        "categories": "Dust and Fine Waste",
+        "description": "Fine particulate dust & non-reusable sweepings isolated in sealed red bins for safe disposal.",
+    },
+]
 
 RECOVERY_STREAMS = ["Reusable", "Recyclable", "Non-Reusable"]
 RECOVERY_STREAM_COLORS = {
     "Reusable": "#0284C7",
-    "Recyclable": "#2E7D32",
+    "Recyclable": "#15803D",
     "Non-Reusable": "#DC2626",
 }
 
@@ -96,12 +157,20 @@ CITIES = ["Kolkata", "Howrah"]
 SHIFTS = ["Shift A (06:00–14:00)", "Shift B (14:00–22:00)", "Shift C (22:00–06:00)"]
 
 STORAGE_DESTINATIONS = [
-    "Fibre Recovery Bay (Recycling)",
-    "Caddies Briquetting / Boiler Fuel Shed",
-    "Re-Spinning / Reprocessing Bin",
-    "Authorized Recycled Felt & Paper Vendor Bay",
-    "Quality Hold & Rejection Cage",
+    "Fibre Recovery Bay (Green Zone)",
+    "Clean Jute Reuse Rack (Green Zone)",
+    "Re-Spinning & Gunny Patching Bin (Blue Zone)",
+    "Caddies Briquetting / Boiler Fuel Shed (Yellow Zone)",
+    "Sealed Red-Bin Dust & Containment Bay (Red Zone)",
 ]
+
+DESTINATION_ALIASES = {
+    "Fibre Recovery Bay (Recycling)": "Fibre Recovery Bay (Green Zone)",
+    "Re-Spinning / Reprocessing Bin": "Re-Spinning & Gunny Patching Bin (Blue Zone)",
+    "Authorized Recycled Felt & Paper Vendor Bay": "Re-Spinning & Gunny Patching Bin (Blue Zone)",
+    "Caddies Briquetting / Boiler Fuel Shed": "Caddies Briquetting / Boiler Fuel Shed (Yellow Zone)",
+    "Quality Hold & Rejection Cage": "Sealed Red-Bin Dust & Containment Bay (Red Zone)",
+}
 
 MAX_SINGLE_WEIGHT_KG = 2500.0
 HIGH_WEIGHT_WARNING_KG = 500.0
@@ -120,12 +189,20 @@ def normalize_department(department: str) -> str:
     return DEPARTMENT_ALIASES.get(cleaned, cleaned)
 
 
+def normalize_storage_destination(destination: str) -> str:
+    """Normalize legacy storage destination labels to current zone-labelled bays."""
+    cleaned = (destination or "").strip()
+    return DESTINATION_ALIASES.get(cleaned, cleaned)
+
+
 def get_category_meta(category: str) -> dict[str, str]:
-    """Return colour and recovery stream metadata for a waste category."""
+    """Return colour, zone, and recovery stream metadata for a waste category."""
     normalized = normalize_waste_category(category)
     return WASTE_CATEGORY_META.get(
         normalized,
         {
+            "zone_name": "Red",
+            "zone_icon": "🔴",
             "color": "#374151",
             "bg": "#F3F4F6",
             "border": "#D1D5DB",
@@ -142,7 +219,8 @@ def render_category_badge_html(category: str) -> str:
     return (
         f'<span style="display:inline-block; background:{meta["bg"]}; color:{meta["color"]}; '
         f'border:1px solid {meta["border"]}; border-radius:999px; padding:0.15rem 0.65rem; '
-        f'font-size:0.78rem; font-weight:700;">{normalized} &bull; {meta["recovery_stream"]}</span>'
+        f'font-size:0.78rem; font-weight:700;">{meta["zone_icon"]} {normalized} '
+        f'({meta["zone_name"]} &bull; {meta["recovery_stream"]})</span>'
     )
 
 
@@ -181,7 +259,7 @@ DEMO_COLLECTION_POINTS = [
         "department": "Fibre Preparation",
         "production_stage": "Carding & Drawing",
         "default_waste_category": "Short Jute Fibres",
-        "default_storage_destination": "Fibre Recovery Bay (Recycling)",
+        "default_storage_destination": "Fibre Recovery Bay (Green Zone)",
         "is_demo": 1,
     },
     {
@@ -192,7 +270,7 @@ DEMO_COLLECTION_POINTS = [
         "department": "Spinning",
         "production_stage": "Spinning & Twisting",
         "default_waste_category": "Broken Yarn",
-        "default_storage_destination": "Re-Spinning / Reprocessing Bin",
+        "default_storage_destination": "Re-Spinning & Gunny Patching Bin (Blue Zone)",
         "is_demo": 1,
     },
     {
@@ -203,7 +281,7 @@ DEMO_COLLECTION_POINTS = [
         "department": "Weaving",
         "production_stage": "Loom Weaving",
         "default_waste_category": "Jute Caddies",
-        "default_storage_destination": "Caddies Briquetting / Boiler Fuel Shed",
+        "default_storage_destination": "Caddies Briquetting / Boiler Fuel Shed (Yellow Zone)",
         "is_demo": 1,
     },
     {
@@ -213,8 +291,8 @@ DEMO_COLLECTION_POINTS = [
         "collection_point_name": "CP-04 Cutting & Finishing Table",
         "department": "Cutting",
         "production_stage": "Calendering, Cutting & Baling",
-        "default_waste_category": "Fabric Cuttings",
-        "default_storage_destination": "Authorized Recycled Felt & Paper Vendor Bay",
+        "default_waste_category": "Gunny Cuttings",
+        "default_storage_destination": "Re-Spinning & Gunny Patching Bin (Blue Zone)",
         "is_demo": 1,
     },
     {
@@ -224,8 +302,8 @@ DEMO_COLLECTION_POINTS = [
         "collection_point_name": "CP-05 Batching & Softening Point",
         "department": "Fibre Preparation",
         "production_stage": "Raw Jute Batching & Softening",
-        "default_waste_category": "Short Jute Fibres",
-        "default_storage_destination": "Fibre Recovery Bay (Recycling)",
+        "default_waste_category": "Reusable Jute Waste",
+        "default_storage_destination": "Clean Jute Reuse Rack (Green Zone)",
         "is_demo": 1,
     },
     {
@@ -236,18 +314,18 @@ DEMO_COLLECTION_POINTS = [
         "department": "Spinning",
         "production_stage": "Warp Winding & Beaming",
         "default_waste_category": "Broken Yarn",
-        "default_storage_destination": "Re-Spinning / Reprocessing Bin",
+        "default_storage_destination": "Re-Spinning & Gunny Patching Bin (Blue Zone)",
         "is_demo": 1,
     },
     {
         "qr_id": "JM-HWH-03",
         "mill_name": "[Demo] Howrah Jute Unit C – Salkia Zone",
         "city": "Howrah",
-        "collection_point_name": "CP-07 Sack Cutting & Rejection Point",
+        "collection_point_name": "CP-07 Sack Cutting & Dust Bay",
         "department": "Cutting",
         "production_stage": "Calendering, Cutting & Baling",
-        "default_waste_category": "Rejected Products",
-        "default_storage_destination": "Quality Hold & Rejection Cage",
+        "default_waste_category": "Dust and Fine Waste",
+        "default_storage_destination": "Sealed Red-Bin Dust & Containment Bay (Red Zone)",
         "is_demo": 1,
     },
     {
@@ -258,7 +336,7 @@ DEMO_COLLECTION_POINTS = [
         "department": "Weaving",
         "production_stage": "Loom Weaving",
         "default_waste_category": "Jute Caddies",
-        "default_storage_destination": "Caddies Briquetting / Boiler Fuel Shed",
+        "default_storage_destination": "Caddies Briquetting / Boiler Fuel Shed (Yellow Zone)",
         "is_demo": 1,
     },
 ]

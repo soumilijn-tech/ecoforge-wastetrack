@@ -35,7 +35,9 @@ from db import (
     insert_waste_record,
     list_pending_sync,
     load_photo_bytes,
+    restore_waste_record,
     save_photo_evidence,
+    soft_delete_waste_record,
     sync_pending_records,
     update_record_photo,
 )
@@ -453,15 +455,19 @@ def test_sqlite_persistence_across_app_restart_and_demo_mode(
 
 def test_segregation_reuse_recycling_and_departments(temp_db: Path) -> None:
     assert WASTE_CATEGORIES == [
-        "Short Jute Fibres",
         "Jute Caddies",
+        "Short Jute Fibres",
         "Broken Yarn",
-        "Fabric Cuttings",
-        "Rejected Products",
+        "Gunny Cuttings",
+        "Dust and Fine Waste",
+        "Reusable Jute Waste",
     ]
+    zones_seen = set()
     for cat in WASTE_CATEGORIES:
         assert cat in WASTE_CATEGORY_META
         assert WASTE_CATEGORY_META[cat]["color"].startswith("#")
+        zones_seen.add(WASTE_CATEGORY_META[cat]["zone_name"])
+    assert zones_seen == {"Green", "Blue", "Yellow", "Red"}
 
     summary = get_dashboard_summary(db_path=temp_db, include_demo=True)
     rr = summary["reuse_recycling"]
@@ -469,9 +475,11 @@ def test_segregation_reuse_recycling_and_departments(temp_db: Path) -> None:
     assert round(rr["reusable_pct"] + rr["recyclable_pct"] + rr["non_reusable_pct"], 1) == pytest.approx(100.0, abs=0.2)
     assert set(summary["by_department"]["department"]) == set(DEPARTMENTS)
     assert not summary["by_department_category"].empty
+    assert not summary["by_zone"].empty
+    assert summary["pending_pickup_count"] >= 1
 
 
-def test_alerts_photo_evidence_sorting_and_pdf_report(
+def test_alerts_photo_evidence_sorting_soft_delete_and_pdf_report(
     temp_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ECOFORGE_SUPERVISOR_PIN", "AUDIT-PIN-88")
@@ -517,6 +525,29 @@ def test_alerts_photo_evidence_sorting_and_pdf_report(
     )
     assert created_ok and rec is not None
 
+    # Content-level duplicate check blocks identical entry even with a new client_tx_id
+    dup_ok, dup_status, _ = insert_waste_record(
+        {
+            "client_tx_id": f"different-{uuid.uuid4()}",
+            "qr_id": pt["qr_id"],
+            "mill_name": pt["mill_name"],
+            "city": pt["city"],
+            "collection_point_name": pt["collection_point_name"],
+            "department": pt["department"],
+            "production_stage": pt["production_stage"],
+            "waste_category": "Short Jute Fibres",
+            "measured_weight_kg": 95.0,
+            "collected_at": "2026-12-20 14:30",
+            "storage_destination": pt["default_storage_destination"],
+            "collection_status": "Pending Pickup",
+            "operator_name": "[Demo] Inspector",
+            "shift": "Shift B (14:00–22:00)",
+            "record_source": "LIVE_ENTRY",
+        },
+        db_path=temp_db,
+    )
+    assert not dup_ok and dup_status == "DUPLICATE"
+
     # Sorting & filtering
     highest_df = fetch_waste_records(sort_by="Highest Weight (kg)", db_path=temp_db)
     assert float(highest_df.iloc[0]["measured_weight_kg"]) == 95.0
@@ -529,9 +560,9 @@ def test_alerts_photo_evidence_sorting_and_pdf_report(
     assert up_ok
     corr_ok, _ = apply_authorised_correction(
         record_id=other_id,
-        new_category="Fabric Cuttings",
+        new_category="Gunny Cuttings",
         new_weight_kg=22.0,
-        new_storage_destination="Authorized Recycled Felt & Paper Vendor Bay",
+        new_storage_destination="Re-Spinning & Gunny Patching Bin (Blue Zone)",
         supervisor_name="Chief Supervisor",
         reason="Updated classification and status",
         pin="AUDIT-PIN-88",
@@ -540,7 +571,30 @@ def test_alerts_photo_evidence_sorting_and_pdf_report(
         db_path=temp_db,
     )
     assert corr_ok
-    assert len(get_all_correction_history(db_path=temp_db)) >= 1
+
+    # Safe Archive (Soft Delete) & Restore preserve SQLite audit history
+    del_ok, _ = soft_delete_waste_record(
+        record_id=other_id,
+        supervisor_name="Chief Supervisor",
+        reason="Temporary archive verification",
+        pin="AUDIT-PIN-88",
+        db_path=temp_db,
+    )
+    assert del_ok
+    assert len(fetch_waste_records(only_deleted=True, db_path=temp_db)) == 1
+    assert other_id not in set(fetch_waste_records(db_path=temp_db)["id"])
+
+    rest_ok, _ = restore_waste_record(
+        record_id=other_id,
+        supervisor_name="Chief Supervisor",
+        reason="Restore verified record",
+        pin="AUDIT-PIN-88",
+        db_path=temp_db,
+    )
+    assert rest_ok
+    assert other_id in set(fetch_waste_records(db_path=temp_db)["id"])
+    hist_actions = [h["action_type"] for h in get_all_correction_history(db_path=temp_db)]
+    assert "EDIT" in hist_actions and "DELETE" in hist_actions and "RESTORE" in hist_actions
 
     # Insert an incomplete live record (missing notes & photo, Needs Verification)
     inc_ok, _, inc_rec = insert_waste_record(
@@ -579,16 +633,19 @@ def test_alerts_photo_evidence_sorting_and_pdf_report(
     assert round(float(periods["monthly"]["total_kg"].sum()), 2) == round(float(all_df["measured_weight_kg"].sum()), 2)
 
     summary = get_dashboard_summary(db_path=temp_db, include_demo=True, high_weight_threshold_kg=60.0)
-    pdf_bytes = generate_pdf_report_bytes(summary, all_df, periods, include_demo=True)
+    pdf_bytes = generate_pdf_report_bytes(
+        summary, all_df, periods, include_demo=True, period_label="2026-12-01 to 2026-12-20"
+    )
     assert pdf_bytes.startswith(b"%PDF")
     assert len(pdf_bytes) > 1000
 
-    # Verify exact SQLite totals and departments appear in the PDF streams
+    # Verify exact SQLite totals, departments, and reporting period appear in PDF streams
     streams = re.findall(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S)
     pdf_text = b"".join(zlib.decompress(st) for st in streams if st.startswith(b"x")).decode(
         "latin-1", "ignore"
     )
     assert f"{summary['total_weight_kg']:.2f} kg" in pdf_text
+    assert "2026-12-01 to 2026-12-20" in pdf_text
     for dept in DEPARTMENTS:
         assert dept in pdf_text
     assert "Short Jute Fibres" in pdf_text

@@ -17,6 +17,7 @@ from PIL import Image, UnidentifiedImageError
 from config import (
     COLLECTION_STATUSES,
     DEPARTMENTS,
+    DESTINATION_ALIASES,
     MAX_SINGLE_WEIGHT_KG,
     RECOVERY_STREAMS,
     WASTE_CATEGORIES,
@@ -26,6 +27,7 @@ from config import (
     get_supervisor_pin,
     get_uploads_dir,
     normalize_department,
+    normalize_storage_destination,
     normalize_waste_category,
 )
 
@@ -96,6 +98,10 @@ def init_db(db_path: Path | str | None = None) -> None:
                 notes TEXT NOT NULL DEFAULT '',
                 record_source TEXT NOT NULL DEFAULT 'LIVE_ENTRY',
                 is_corrected INTEGER NOT NULL DEFAULT 0,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT NOT NULL DEFAULT '',
+                deleted_by TEXT NOT NULL DEFAULT '',
+                delete_reason TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -120,6 +126,7 @@ def init_db(db_path: Path | str | None = None) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 record_id INTEGER NOT NULL,
                 record_code TEXT NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'EDIT',
                 supervisor_name TEXT NOT NULL,
                 reason TEXT NOT NULL,
                 old_category TEXT NOT NULL,
@@ -158,11 +165,24 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE waste_records ADD COLUMN photo_path TEXT NOT NULL DEFAULT ''"
         )
+    if "is_deleted" not in wr_cols:
+        conn.execute(
+            "ALTER TABLE waste_records ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"
+        )
+    for col in ["deleted_at", "deleted_by", "delete_reason"]:
+        if col not in wr_cols:
+            conn.execute(
+                f"ALTER TABLE waste_records ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+            )
 
     ac_cols = {
         row["name"]
         for row in conn.execute("PRAGMA table_info(audit_corrections)").fetchall()
     }
+    if "action_type" not in ac_cols:
+        conn.execute(
+            "ALTER TABLE audit_corrections ADD COLUMN action_type TEXT NOT NULL DEFAULT 'EDIT'"
+        )
     for col in [
         "old_recovery_stream",
         "new_recovery_stream",
@@ -174,10 +194,16 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
                 f"ALTER TABLE audit_corrections ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
             )
 
-    # Normalize legacy category and department labels cleanly.
-    conn.execute(
-        "UPDATE waste_records SET waste_category = 'Short Jute Fibres' WHERE waste_category = 'Short Fibres'"
-    )
+    # Normalize legacy category, department, and storage destination labels cleanly.
+    for old_cat, new_cat in [
+        ("Short Fibres", "Short Jute Fibres"),
+        ("Fabric Cuttings", "Gunny Cuttings"),
+        ("Rejected Products", "Dust and Fine Waste"),
+    ]:
+        conn.execute(
+            "UPDATE waste_records SET waste_category = ? WHERE waste_category = ?",
+            (new_cat, old_cat),
+        )
     for old_dept, new_dept in [
         ("Preparing & Carding", "Fibre Preparation"),
         ("Batching & Selection", "Fibre Preparation"),
@@ -188,6 +214,15 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
             "UPDATE waste_records SET department = ? WHERE department = ?",
             (new_dept, old_dept),
         )
+    for old_dest, new_dest in DESTINATION_ALIASES.items():
+        conn.execute(
+            "UPDATE waste_records SET storage_destination = ? WHERE storage_destination = ?",
+            (new_dest, old_dest),
+        )
+    conn.execute(
+        "UPDATE waste_records SET notes = '[SAMPLE DEMONSTRATION DATA] Synthetic sample entry for system demonstration.' "
+        "WHERE record_source = 'SAMPLE_DEMO' AND notes LIKE '%Assignment%'"
+    )
 
     rows = conn.execute(
         "SELECT id, waste_category FROM waste_records WHERE recovery_stream IS NULL OR recovery_stream = ''"
@@ -368,6 +403,27 @@ def insert_waste_record(
         record_code = record_data.get("record_code") or _next_record_code(conn)
         normalized_cat = normalize_waste_category(str(record_data["waste_category"]))
         normalized_dept = normalize_department(str(record_data["department"]))
+        normalized_dest = normalize_storage_destination(str(record_data["storage_destination"]))
+        rounded_weight = round(float(record_data["measured_weight_kg"]), 2)
+        collected_at = str(record_data["collected_at"]).strip()
+        qr_id = str(record_data["qr_id"]).strip()
+        record_source = str(record_data.get("record_source") or "LIVE_ENTRY")
+
+        if record_source != "SAMPLE_DEMO":
+            content_dup = conn.execute(
+                """
+                SELECT * FROM waste_records
+                WHERE is_deleted = 0
+                  AND qr_id = ?
+                  AND waste_category = ?
+                  AND measured_weight_kg = ?
+                  AND collected_at = ?
+                """,
+                (qr_id, normalized_cat, rounded_weight, collected_at),
+            ).fetchone()
+            if content_dup:
+                return False, "DUPLICATE", dict(content_dup)
+
         recovery_stream = str(
             record_data.get("recovery_stream")
             or get_category_meta(normalized_cat)["recovery_stream"]
@@ -378,7 +434,7 @@ def insert_waste_record(
         payload = {
             "record_code": record_code,
             "client_tx_id": client_tx_id,
-            "qr_id": str(record_data["qr_id"]).strip(),
+            "qr_id": qr_id,
             "mill_name": str(record_data["mill_name"]).strip(),
             "city": str(record_data["city"]).strip(),
             "collection_point_name": str(record_data["collection_point_name"]).strip(),
@@ -386,16 +442,17 @@ def insert_waste_record(
             "production_stage": str(record_data["production_stage"]).strip(),
             "waste_category": normalized_cat,
             "recovery_stream": recovery_stream,
-            "measured_weight_kg": round(float(record_data["measured_weight_kg"]), 2),
-            "collected_at": str(record_data["collected_at"]).strip(),
-            "storage_destination": str(record_data["storage_destination"]).strip(),
+            "measured_weight_kg": rounded_weight,
+            "collected_at": collected_at,
+            "storage_destination": normalized_dest,
             "collection_status": collection_status,
             "photo_path": str(record_data.get("photo_path") or "").strip(),
             "operator_name": str(record_data["operator_name"]).strip(),
             "shift": str(record_data["shift"]).strip(),
             "notes": str(record_data.get("notes") or "").strip(),
-            "record_source": str(record_data.get("record_source") or "LIVE_ENTRY"),
+            "record_source": record_source,
             "is_corrected": 0,
+            "is_deleted": 0,
             "created_at": now_iso,
             "updated_at": now_iso,
         }
@@ -408,14 +465,14 @@ def insert_waste_record(
                 waste_category, recovery_stream, measured_weight_kg, collected_at,
                 storage_destination, collection_status, photo_path,
                 operator_name, shift, notes,
-                record_source, is_corrected, created_at, updated_at
+                record_source, is_corrected, is_deleted, created_at, updated_at
             ) VALUES (
                 :record_code, :client_tx_id, :qr_id, :mill_name, :city,
                 :collection_point_name, :department, :production_stage,
                 :waste_category, :recovery_stream, :measured_weight_kg, :collected_at,
                 :storage_destination, :collection_status, :photo_path,
                 :operator_name, :shift, :notes,
-                :record_source, :is_corrected, :created_at, :updated_at
+                :record_source, :is_corrected, :is_deleted, :created_at, :updated_at
             )
             """,
             payload,
@@ -558,11 +615,18 @@ def fetch_waste_records(
     start_date: str | None = None,
     end_date: str | None = None,
     sort_by: str = "Newest First",
+    include_deleted: bool = False,
+    only_deleted: bool = False,
     db_path: Path | str | None = None,
 ) -> pd.DataFrame:
     """Query waste_records with optional search, multi-facet filters, and sorting."""
     clauses = ["1=1"]
     params: list[Any] = []
+
+    if only_deleted:
+        clauses.append("is_deleted = 1")
+    elif not include_deleted:
+        clauses.append("is_deleted = 0")
 
     if city and city != "All":
         clauses.append("city = ?")
@@ -698,14 +762,14 @@ def apply_authorised_correction(
         conn.execute(
             """
             INSERT INTO audit_corrections (
-                record_id, record_code, supervisor_name, reason,
+                record_id, record_code, action_type, supervisor_name, reason,
                 old_category, new_category,
                 old_weight_kg, new_weight_kg,
                 old_storage_destination, new_storage_destination,
                 old_recovery_stream, new_recovery_stream,
                 old_collection_status, new_collection_status,
                 corrected_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, 'EDIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 existing["id"],
@@ -717,7 +781,7 @@ def apply_authorised_correction(
                 float(existing["measured_weight_kg"]),
                 weight,
                 existing["storage_destination"],
-                new_storage_destination.strip(),
+                normalize_storage_destination(new_storage_destination),
                 existing["recovery_stream"] or "",
                 resolved_stream,
                 existing["collection_status"] or "Collected",
@@ -742,13 +806,162 @@ def apply_authorised_correction(
                 normalized_category,
                 resolved_stream,
                 weight,
-                new_storage_destination.strip(),
+                normalize_storage_destination(new_storage_destination),
                 resolved_status,
                 now_iso,
                 existing["id"],
             ),
         )
         return True, f"Correction saved for {existing['record_code']} and logged in audit trail."
+
+
+def soft_delete_waste_record(
+    record_id: int,
+    supervisor_name: str,
+    reason: str,
+    pin: str,
+    db_path: Path | str | None = None,
+) -> tuple[bool, str]:
+    """Safely archive (soft-delete) a waste record while preserving full SQLite audit history."""
+    expected_pin = get_supervisor_pin()
+    if not expected_pin:
+        return (
+            False,
+            "Supervisor PIN is not configured. Set ECOFORGE_SUPERVISOR_PIN in Streamlit Secrets or environment variables.",
+        )
+    if pin.strip() != expected_pin:
+        return False, "Invalid supervisor authorisation PIN."
+    if not supervisor_name.strip():
+        return False, "Supervisor name is required."
+    if len(reason.strip()) < 5:
+        return False, "Please provide a brief reason (at least 5 characters) for deletion."
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM waste_records WHERE id = ?", (int(record_id),)
+        ).fetchone()
+        if not existing:
+            return False, "Selected record was not found."
+        if int(existing["is_deleted"] or 0) == 1:
+            return False, f"Record {existing['record_code']} is already archived."
+
+        conn.execute(
+            """
+            INSERT INTO audit_corrections (
+                record_id, record_code, action_type, supervisor_name, reason,
+                old_category, new_category,
+                old_weight_kg, new_weight_kg,
+                old_storage_destination, new_storage_destination,
+                old_recovery_stream, new_recovery_stream,
+                old_collection_status, new_collection_status,
+                corrected_at
+            ) VALUES (?, ?, 'DELETE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                existing["id"],
+                existing["record_code"],
+                supervisor_name.strip(),
+                reason.strip(),
+                existing["waste_category"],
+                existing["waste_category"],
+                float(existing["measured_weight_kg"]),
+                float(existing["measured_weight_kg"]),
+                existing["storage_destination"],
+                existing["storage_destination"],
+                existing["recovery_stream"] or "",
+                existing["recovery_stream"] or "",
+                existing["collection_status"] or "Collected",
+                "Archived (Deleted)",
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE waste_records
+            SET is_deleted = 1,
+                deleted_at = ?,
+                deleted_by = ?,
+                delete_reason = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now_iso, supervisor_name.strip(), reason.strip(), now_iso, existing["id"]),
+        )
+        return True, f"Record {existing['record_code']} safely archived and logged in history."
+
+
+def restore_waste_record(
+    record_id: int,
+    supervisor_name: str,
+    reason: str,
+    pin: str,
+    db_path: Path | str | None = None,
+) -> tuple[bool, str]:
+    """Restore an archived (soft-deleted) record and record the restore event in audit history."""
+    expected_pin = get_supervisor_pin()
+    if not expected_pin:
+        return (
+            False,
+            "Supervisor PIN is not configured. Set ECOFORGE_SUPERVISOR_PIN in Streamlit Secrets or environment variables.",
+        )
+    if pin.strip() != expected_pin:
+        return False, "Invalid supervisor authorisation PIN."
+    if not supervisor_name.strip():
+        return False, "Supervisor name is required."
+    if len(reason.strip()) < 5:
+        return False, "Please provide a brief reason (at least 5 characters) for restoration."
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM waste_records WHERE id = ?", (int(record_id),)
+        ).fetchone()
+        if not existing:
+            return False, "Selected record was not found."
+        if int(existing["is_deleted"] or 0) == 0:
+            return False, f"Record {existing['record_code']} is already active."
+
+        conn.execute(
+            """
+            INSERT INTO audit_corrections (
+                record_id, record_code, action_type, supervisor_name, reason,
+                old_category, new_category,
+                old_weight_kg, new_weight_kg,
+                old_storage_destination, new_storage_destination,
+                old_recovery_stream, new_recovery_stream,
+                old_collection_status, new_collection_status,
+                corrected_at
+            ) VALUES (?, ?, 'RESTORE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                existing["id"],
+                existing["record_code"],
+                supervisor_name.strip(),
+                reason.strip(),
+                existing["waste_category"],
+                existing["waste_category"],
+                float(existing["measured_weight_kg"]),
+                float(existing["measured_weight_kg"]),
+                existing["storage_destination"],
+                existing["storage_destination"],
+                existing["recovery_stream"] or "",
+                existing["recovery_stream"] or "",
+                "Archived (Deleted)",
+                existing["collection_status"] or "Collected",
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE waste_records
+            SET is_deleted = 0,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now_iso, existing["id"]),
+        )
+        return True, f"Record {existing['record_code']} restored to active SQLite records."
 
 
 def get_correction_history(
@@ -849,14 +1062,16 @@ def get_supervisor_alerts(
     db_path: Path | str | None = None,
     include_demo: bool = True,
     high_weight_threshold_kg: float | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
-    """Identify high-waste alerts, incomplete records, and pending collections from SQLite."""
+    """Identify excessive waste alerts, incomplete records, and pending collections from SQLite."""
     threshold = (
         float(high_weight_threshold_kg)
         if high_weight_threshold_kg is not None
         else get_high_batch_alert_kg()
     )
-    df = fetch_waste_records(db_path=db_path)
+    df = fetch_waste_records(start_date=start_date, end_date=end_date, db_path=db_path)
     if not include_demo and not df.empty:
         df = df[df["record_source"] != "SAMPLE_DEMO"].copy()
 
@@ -864,12 +1079,33 @@ def get_supervisor_alerts(
     points = list_collection_points(db_path=db_path)
 
     high_waste_alerts: list[dict[str, Any]] = []
+    dept_spike_alerts: list[dict[str, Any]] = []
     pending_pickup_alerts: list[dict[str, Any]] = []
     incomplete_alerts: list[dict[str, Any]] = []
     stale_point_alerts: list[dict[str, Any]] = []
 
     if not df.empty:
-        for _, row in df.iterrows():
+        work = df.copy()
+        work["date"] = work["collected_at"].str.slice(0, 10)
+        work["measured_weight_kg"] = work["measured_weight_kg"].astype(float)
+
+        # Daily department total alerts (>= 1.75x batch threshold)
+        daily_dept_threshold = round(threshold * 1.75, 1)
+        dept_daily = work.groupby(["date", "department"], as_index=False)[
+            "measured_weight_kg"
+        ].sum()
+        for _, drow in dept_daily.iterrows():
+            if float(drow["measured_weight_kg"]) >= daily_dept_threshold:
+                dept_spike_alerts.append(
+                    {
+                        "date": str(drow["date"]),
+                        "department": str(drow["department"]),
+                        "total_kg": round(float(drow["measured_weight_kg"]), 2),
+                        "daily_limit_kg": daily_dept_threshold,
+                    }
+                )
+
+        for _, row in work.iterrows():
             weight = float(row["measured_weight_kg"])
             status = str(row.get("collection_status") or "Collected")
             photo = str(row.get("photo_path") or "").strip()
@@ -927,7 +1163,7 @@ def get_supervisor_alerts(
 
         # Check collection points with no activity in the last 48 hours.
         cutoff = (datetime.now() - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M")
-        recent_qr_ids = set(df.loc[df["collected_at"] >= cutoff, "qr_id"].astype(str))
+        recent_qr_ids = set(work.loc[work["collected_at"] >= cutoff, "qr_id"].astype(str))
         for pt in points:
             if pt["qr_id"] not in recent_qr_ids:
                 stale_point_alerts.append(
@@ -951,6 +1187,7 @@ def get_supervisor_alerts(
 
     total_alerts = (
         len(high_waste_alerts)
+        + len(dept_spike_alerts)
         + len(pending_pickup_alerts)
         + len(pending_sync)
         + len(incomplete_alerts)
@@ -958,6 +1195,7 @@ def get_supervisor_alerts(
     return {
         "threshold_kg": threshold,
         "high_waste_alerts": high_waste_alerts,
+        "dept_spike_alerts": dept_spike_alerts,
         "pending_pickup_alerts": pending_pickup_alerts,
         "pending_offline_count": len(pending_sync),
         "incomplete_alerts": incomplete_alerts,
@@ -970,9 +1208,11 @@ def get_dashboard_summary(
     db_path: Path | str | None = None,
     include_demo: bool = True,
     high_weight_threshold_kg: float | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
     """Compute aggregated KPIs, reuse/recycling, alerts, and breakdown DataFrames from SQLite."""
-    df = fetch_waste_records(db_path=db_path)
+    df = fetch_waste_records(start_date=start_date, end_date=end_date, db_path=db_path)
     if not include_demo and not df.empty:
         df = df[df["record_source"] != "SAMPLE_DEMO"].copy()
 
@@ -983,11 +1223,26 @@ def get_dashboard_summary(
         db_path=db_path,
         include_demo=include_demo,
         high_weight_threshold_kg=high_weight_threshold_kg,
+        start_date=start_date,
+        end_date=end_date,
     )
 
     if df.empty:
         empty_dept = pd.DataFrame(
-            [{"department": d, "total_kg": 0.0, "entries": 0, "share_pct": 0.0} for d in DEPARTMENTS]
+            [
+                {
+                    "department": d,
+                    "total_kg": 0.0,
+                    "recycled_kg": 0.0,
+                    "reusable_kg": 0.0,
+                    "non_reusable_kg": 0.0,
+                    "recycling_pct": 0.0,
+                    "diversion_pct": 0.0,
+                    "entries": 0,
+                    "share_pct": 0.0,
+                }
+                for d in DEPARTMENTS
+            ]
         )
         return {
             "total_weight_kg": 0.0,
@@ -997,6 +1252,8 @@ def get_dashboard_summary(
             "live_weight_kg": 0.0,
             "live_records": 0,
             "pending_sync_count": pending_count,
+            "pending_pickup_count": 0,
+            "pending_pickup_kg": 0.0,
             "collection_points_count": points_count,
             "top_category": "N/A",
             "reuse_recycling": reuse_recycling,
@@ -1006,6 +1263,7 @@ def get_dashboard_summary(
                 columns=["department", "waste_category", "total_kg", "entries"]
             ),
             "by_category": pd.DataFrame(columns=["waste_category", "total_kg", "entries"]),
+            "by_zone": pd.DataFrame(columns=["zone_name", "total_kg", "entries", "pct"]),
             "by_city": pd.DataFrame(columns=["city", "total_kg", "entries"]),
             "by_mill": pd.DataFrame(columns=["mill_name", "city", "total_kg", "entries"]),
             "daily_trend": pd.DataFrame(columns=["date", "total_kg", "entries"]),
@@ -1014,28 +1272,60 @@ def get_dashboard_summary(
 
     df["measured_weight_kg"] = df["measured_weight_kg"].astype(float)
     df["date"] = df["collected_at"].str.slice(0, 10)
+    df["zone_name"] = df["waste_category"].map(
+        lambda c: get_category_meta(str(c))["zone_name"]
+    )
+    if "recovery_stream" not in df.columns:
+        df["recovery_stream"] = df["waste_category"].map(
+            lambda c: get_category_meta(str(c))["recovery_stream"]
+        )
 
     demo_mask = df["record_source"] == "SAMPLE_DEMO"
     total_kg = round(float(df["measured_weight_kg"].sum()), 2)
     demo_kg = round(float(df.loc[demo_mask, "measured_weight_kg"].sum()), 2)
     live_kg = round(float(df.loc[~demo_mask, "measured_weight_kg"].sum()), 2)
 
-    dept_raw = df.groupby("department", as_index=False).agg(
-        total_kg=("measured_weight_kg", "sum"), entries=("id", "count")
-    )
-    dept_map = {str(r["department"]): r for _, r in dept_raw.iterrows()}
+    pending_mask = df["collection_status"] == "Pending Pickup"
+    pending_pickup_count = int(pending_mask.sum())
+    pending_pickup_kg = round(float(df.loc[pending_mask, "measured_weight_kg"].sum()), 2)
+
     dept_rows = []
     seen_depts = set()
-    for dept in [*DEPARTMENTS, *sorted(set(dept_map.keys()) - set(DEPARTMENTS))]:
+    all_depts = [*DEPARTMENTS, *sorted(set(df["department"].astype(str)) - set(DEPARTMENTS))]
+    for dept in all_depts:
         if dept in seen_depts:
             continue
         seen_depts.add(dept)
-        row = dept_map.get(dept)
-        kg = round(float(row["total_kg"]), 2) if row is not None else 0.0
-        entries = int(row["entries"]) if row is not None else 0
+        sub = df[df["department"] == dept]
+        kg = round(float(sub["measured_weight_kg"].sum()), 2)
+        rec_kg = round(
+            float(sub.loc[sub["recovery_stream"] == "Recyclable", "measured_weight_kg"].sum()),
+            2,
+        )
+        reu_kg = round(
+            float(sub.loc[sub["recovery_stream"] == "Reusable", "measured_weight_kg"].sum()),
+            2,
+        )
+        non_kg = round(
+            float(sub.loc[sub["recovery_stream"] == "Non-Reusable", "measured_weight_kg"].sum()),
+            2,
+        )
+        entries = int(len(sub))
         share_pct = round((kg / total_kg) * 100.0, 1) if total_kg > 0 else 0.0
+        recycling_pct = round((rec_kg / kg) * 100.0, 1) if kg > 0 else 0.0
+        diversion_pct = round(((rec_kg + reu_kg) / kg) * 100.0, 1) if kg > 0 else 0.0
         dept_rows.append(
-            {"department": dept, "total_kg": kg, "entries": entries, "share_pct": share_pct}
+            {
+                "department": dept,
+                "total_kg": kg,
+                "recycled_kg": rec_kg,
+                "reusable_kg": reu_kg,
+                "non_reusable_kg": non_kg,
+                "recycling_pct": recycling_pct,
+                "diversion_pct": diversion_pct,
+                "entries": entries,
+                "share_pct": share_pct,
+            }
         )
     by_department = pd.DataFrame(dept_rows).sort_values("total_kg", ascending=False)
 
@@ -1048,6 +1338,14 @@ def get_dashboard_summary(
         df.groupby("waste_category", as_index=False)
         .agg(total_kg=("measured_weight_kg", "sum"), entries=("id", "count"))
         .sort_values("total_kg", ascending=False)
+    )
+    zone_raw = (
+        df.groupby("zone_name", as_index=False)
+        .agg(total_kg=("measured_weight_kg", "sum"), entries=("id", "count"))
+        .sort_values("total_kg", ascending=False)
+    )
+    zone_raw["pct"] = zone_raw["total_kg"].map(
+        lambda v: round((float(v) / total_kg) * 100.0, 1) if total_kg > 0 else 0.0
     )
     by_city = (
         df.groupby("city", as_index=False)
@@ -1077,6 +1375,8 @@ def get_dashboard_summary(
         "live_weight_kg": live_kg,
         "live_records": int((~demo_mask).sum()),
         "pending_sync_count": pending_count,
+        "pending_pickup_count": pending_pickup_count,
+        "pending_pickup_kg": pending_pickup_kg,
         "collection_points_count": points_count,
         "top_category": top_category,
         "reuse_recycling": reuse_recycling,
@@ -1084,6 +1384,7 @@ def get_dashboard_summary(
         "by_department": by_department,
         "by_department_category": by_department_category,
         "by_category": by_category,
+        "by_zone": zone_raw,
         "by_city": by_city,
         "by_mill": by_mill,
         "daily_trend": daily_trend,

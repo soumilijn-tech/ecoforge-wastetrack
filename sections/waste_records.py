@@ -25,7 +25,9 @@ from db import (
     get_record_by_id,
     list_collection_points,
     load_photo_bytes,
+    restore_waste_record,
     save_photo_evidence,
+    soft_delete_waste_record,
     update_record_photo,
 )
 
@@ -242,8 +244,9 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
 
             history = get_correction_history(rec["id"])
             if history:
-                st.markdown("**Record Edit History:**")
+                st.markdown("**Record Audit History:**")
                 for h in history:
+                    action = h.get("action_type") or "EDIT"
                     stream_note = (
                         f", Stream `{h['old_recovery_stream']}` → `{h['new_recovery_stream']}`"
                         if h.get("old_recovery_stream") != h.get("new_recovery_stream")
@@ -257,114 +260,204 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
                         else ""
                     )
                     st.caption(
-                        f"[{h['corrected_at']}] **{h['supervisor_name']}**: "
+                        f"[{h['corrected_at']}] **[{action}] {h['supervisor_name']}**: "
                         f"Category `{h['old_category']}` → `{h['new_category']}`, "
                         f"Weight `{h['old_weight_kg']} kg` → `{h['new_weight_kg']} kg`"
                         f"{stream_note}{status_note} | Reason: {h['reason']}"
                     )
 
         with edit_col:
-            st.markdown("#### Authorised Record Correction")
+            edit_tab, delete_tab = st.tabs(
+                ["Authorised Record Edit", "Safe Archive / Delete"]
+            )
             pin_configured = is_supervisor_pin_configured()
-            if pin_configured:
-                st.caption(
-                    "Corrections require supervisor authorisation (via `ECOFORGE_SUPERVISOR_PIN` / "
-                    "Streamlit Secrets) and write a permanent audit entry."
-                )
-            else:
-                st.warning(
-                    "Supervisor correction PIN is not configured. Add `ECOFORGE_SUPERVISOR_PIN` to "
-                    "Streamlit Community Cloud Secrets, `.streamlit/secrets.toml`, or environment variables."
-                )
-            with st.form(f"correction_form_{rec['id']}"):
-                cat_idx = (
-                    WASTE_CATEGORIES.index(rec["waste_category"])
-                    if rec["waste_category"] in WASTE_CATEGORIES
-                    else 0
-                )
-                new_category = st.selectbox(
-                    "Corrected Waste Category",
-                    options=WASTE_CATEGORIES,
-                    index=cat_idx,
-                )
-                curr_stream = rec.get("recovery_stream") or RECOVERY_STREAMS[0]
-                stream_idx = (
-                    RECOVERY_STREAMS.index(curr_stream)
-                    if curr_stream in RECOVERY_STREAMS
-                    else 0
-                )
-                new_stream = st.selectbox(
-                    "Corrected Recovery Stream",
-                    options=RECOVERY_STREAMS,
-                    index=stream_idx,
-                )
-                new_weight = st.number_input(
-                    "Corrected Measured Weight (kg)",
-                    min_value=0.01,
-                    max_value=2500.0,
-                    value=float(rec["measured_weight_kg"]),
-                    step=0.5,
-                    format="%.2f",
-                )
-                curr_status = rec.get("collection_status") or COLLECTION_STATUSES[0]
-                status_idx = (
-                    COLLECTION_STATUSES.index(curr_status)
-                    if curr_status in COLLECTION_STATUSES
-                    else 0
-                )
-                new_status = st.selectbox(
-                    "Corrected Collection Status",
-                    options=COLLECTION_STATUSES,
-                    index=status_idx,
-                )
-                dest_idx = (
-                    STORAGE_DESTINATIONS.index(rec["storage_destination"])
-                    if rec["storage_destination"] in STORAGE_DESTINATIONS
-                    else 0
-                )
-                new_dest = st.selectbox(
-                    "Corrected Storage Destination",
-                    options=STORAGE_DESTINATIONS,
-                    index=dest_idx,
-                )
-                supervisor_name = st.text_input(
-                    "Authorised Supervisor Name",
-                    placeholder="e.g., S. Chatterjee (Shift Supervisor)",
-                )
-                reason = st.text_input(
-                    "Reason for Correction",
-                    placeholder="e.g., Scale tare weight adjusted after bin verification",
-                )
-                pin = st.text_input(
-                    "Supervisor Authorisation PIN",
-                    type="password",
-                    placeholder="Configured via ECOFORGE_SUPERVISOR_PIN",
-                )
-                apply_btn = st.form_submit_button(
-                    "Apply Authorised Correction",
-                    type="primary",
-                    use_container_width=True,
-                )
 
-            if apply_btn:
-                ok, msg = apply_authorised_correction(
-                    record_id=rec["id"],
-                    new_category=new_category,
-                    new_weight_kg=new_weight,
-                    new_storage_destination=new_dest,
-                    supervisor_name=supervisor_name,
-                    reason=reason,
-                    pin=pin,
-                    new_recovery_stream=new_stream,
-                    new_collection_status=new_status,
-                )
-                if ok:
-                    st.success(msg)
-                    st.rerun()
+            with edit_tab:
+                if pin_configured:
+                    st.caption(
+                        "Edits require supervisor authorisation (via `ECOFORGE_SUPERVISOR_PIN` / "
+                        "Streamlit Secrets) and write a permanent audit entry."
+                    )
                 else:
-                    st.error(msg)
+                    st.warning(
+                        "Supervisor correction PIN is not configured. Add `ECOFORGE_SUPERVISOR_PIN` to "
+                        "Streamlit Community Cloud Secrets, `.streamlit/secrets.toml`, or environment variables."
+                    )
+                with st.form(f"correction_form_{rec['id']}"):
+                    cat_idx = (
+                        WASTE_CATEGORIES.index(rec["waste_category"])
+                        if rec["waste_category"] in WASTE_CATEGORIES
+                        else 0
+                    )
+                    new_category = st.selectbox(
+                        "Corrected Waste Category",
+                        options=WASTE_CATEGORIES,
+                        index=cat_idx,
+                    )
+                    curr_stream = rec.get("recovery_stream") or RECOVERY_STREAMS[0]
+                    stream_idx = (
+                        RECOVERY_STREAMS.index(curr_stream)
+                        if curr_stream in RECOVERY_STREAMS
+                        else 0
+                    )
+                    new_stream = st.selectbox(
+                        "Corrected Recovery Stream",
+                        options=RECOVERY_STREAMS,
+                        index=stream_idx,
+                    )
+                    new_weight = st.number_input(
+                        "Corrected Measured Weight (kg)",
+                        min_value=0.01,
+                        max_value=2500.0,
+                        value=float(rec["measured_weight_kg"]),
+                        step=0.5,
+                        format="%.2f",
+                    )
+                    curr_status = rec.get("collection_status") or COLLECTION_STATUSES[0]
+                    status_idx = (
+                        COLLECTION_STATUSES.index(curr_status)
+                        if curr_status in COLLECTION_STATUSES
+                        else 0
+                    )
+                    new_status = st.selectbox(
+                        "Corrected Collection Status",
+                        options=COLLECTION_STATUSES,
+                        index=status_idx,
+                    )
+                    dest_idx = (
+                        STORAGE_DESTINATIONS.index(rec["storage_destination"])
+                        if rec["storage_destination"] in STORAGE_DESTINATIONS
+                        else 0
+                    )
+                    new_dest = st.selectbox(
+                        "Corrected Storage Destination",
+                        options=STORAGE_DESTINATIONS,
+                        index=dest_idx,
+                    )
+                    supervisor_name = st.text_input(
+                        "Authorised Supervisor Name",
+                        placeholder="e.g., S. Chatterjee (Shift Supervisor)",
+                    )
+                    reason = st.text_input(
+                        "Reason for Correction",
+                        placeholder="e.g., Scale tare weight adjusted after bin verification",
+                    )
+                    pin = st.text_input(
+                        "Supervisor Authorisation PIN",
+                        type="password",
+                        placeholder="Configured via ECOFORGE_SUPERVISOR_PIN",
+                    )
+                    apply_btn = st.form_submit_button(
+                        "Apply Authorised Correction",
+                        type="primary",
+                        use_container_width=True,
+                    )
 
-    with st.expander("Full Edit History Log (All Authorised Corrections)"):
+                if apply_btn:
+                    ok, msg = apply_authorised_correction(
+                        record_id=rec["id"],
+                        new_category=new_category,
+                        new_weight_kg=new_weight,
+                        new_storage_destination=new_dest,
+                        supervisor_name=supervisor_name,
+                        reason=reason,
+                        pin=pin,
+                        new_recovery_stream=new_stream,
+                        new_collection_status=new_status,
+                    )
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+            with delete_tab:
+                st.caption(
+                    "Safe archive removes the entry from active analytics while preserving the record "
+                    "and audit trail inside SQLite history (recoverable anytime)."
+                )
+                with st.form(f"delete_form_{rec['id']}"):
+                    del_supervisor = st.text_input(
+                        "Supervisor Name",
+                        placeholder="e.g., S. Chatterjee",
+                    )
+                    del_reason = st.text_input(
+                        "Reason for Archiving / Deletion",
+                        placeholder="e.g., Erroneous duplicate scale entry",
+                    )
+                    del_pin = st.text_input(
+                        "Supervisor Authorisation PIN",
+                        type="password",
+                        placeholder="Configured via ECOFORGE_SUPERVISOR_PIN",
+                    )
+                    del_confirm = st.checkbox(
+                        f"Confirm safe archive of {rec['record_code']} ({rec['measured_weight_kg']} kg)"
+                    )
+                    del_btn = st.form_submit_button(
+                        "Archive (Safe Delete) Record",
+                        use_container_width=True,
+                    )
+
+                if del_btn:
+                    if not del_confirm:
+                        st.error("Please tick the confirmation box before archiving this record.")
+                    else:
+                        ok_d, msg_d = soft_delete_waste_record(
+                            record_id=rec["id"],
+                            supervisor_name=del_supervisor,
+                            reason=del_reason,
+                            pin=del_pin,
+                        )
+                        if ok_d:
+                            st.success(msg_d)
+                            st.rerun()
+                        else:
+                            st.error(msg_d)
+
+    with st.expander("Archived (Safe-Deleted) Records & Restore"):
+        archived_df = fetch_waste_records(only_deleted=True)
+        if archived_df.empty:
+            st.caption("No archived records in SQLite.")
+        else:
+            st.dataframe(
+                archived_df[
+                    [
+                        "record_code",
+                        "collected_at",
+                        "department",
+                        "waste_category",
+                        "measured_weight_kg",
+                        "deleted_by",
+                        "delete_reason",
+                        "deleted_at",
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+            restore_map = {
+                f"{r['record_code']} | {r['waste_category']} ({r['measured_weight_kg']} kg)": int(r["id"])
+                for _, r in archived_df.iterrows()
+            }
+            with st.form("restore_archived_form"):
+                chosen_restore = st.selectbox("Select Archived Record to Restore", list(restore_map.keys()))
+                r_sup = st.text_input("Supervisor Name", key="restore_sup")
+                r_reason = st.text_input("Reason for Restore", key="restore_reason")
+                r_pin = st.text_input("Supervisor Authorisation PIN", type="password", key="restore_pin")
+                if st.form_submit_button("Restore Selected Record"):
+                    ok_r, msg_r = restore_waste_record(
+                        record_id=restore_map[chosen_restore],
+                        supervisor_name=r_sup,
+                        reason=r_reason,
+                        pin=r_pin,
+                    )
+                    if ok_r:
+                        st.success(msg_r)
+                        st.rerun()
+                    else:
+                        st.error(msg_r)
+
+    with st.expander("Full Record History Log (All Edits, Archives & Restores)"):
         all_hist = get_all_correction_history(limit=50)
         if not all_hist:
             st.caption("No record edits have been logged yet.")

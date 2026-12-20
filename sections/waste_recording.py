@@ -199,7 +199,7 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
             )
 
         photo_file = st.file_uploader(
-            "Photo Evidence of Collected Waste (Optional PNG/JPG)",
+            "Upload Photo Evidence of Collected Waste (Optional PNG/JPG)",
             type=["png", "jpg", "jpeg"],
             help="Attach a photograph of the weighed jute waste batch for supervisor verification.",
         )
@@ -215,6 +215,19 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
             use_container_width=True,
         )
 
+    with st.expander("Or Capture Waste Photo Using Device Camera"):
+        cam_photo = st.camera_input(
+            "Capture Photo Evidence",
+            key="waste_recording_cam_photo",
+            help="Requires HTTPS (Streamlit Community Cloud) or localhost camera access.",
+        )
+        if cam_photo is not None:
+            st.image(cam_photo, caption="Captured Photo Ready to Attach", width=220)
+            st.session_state["_pending_cam_photo"] = {
+                "bytes": cam_photo.getvalue(),
+                "name": "camera_evidence.jpg",
+            }
+
     if submitted:
         if measured_weight <= 0:
             st.error("Actual measured weight must be greater than 0.00 kg.")
@@ -222,9 +235,18 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
             st.error("Operator / Recorder name is required.")
         else:
             saved_photo_name = ""
+            chosen_photo_bytes = None
+            chosen_photo_name = "evidence.jpg"
             if photo_file is not None:
+                chosen_photo_bytes = photo_file.getvalue()
+                chosen_photo_name = photo_file.name
+            elif st.session_state.get("_pending_cam_photo"):
+                chosen_photo_bytes = st.session_state["_pending_cam_photo"]["bytes"]
+                chosen_photo_name = st.session_state["_pending_cam_photo"]["name"]
+
+            if chosen_photo_bytes is not None:
                 ok_photo, photo_res = save_photo_evidence(
-                    photo_file.getvalue(), photo_file.name
+                    chosen_photo_bytes, chosen_photo_name
                 )
                 if not ok_photo:
                     st.error(photo_res)
@@ -265,6 +287,7 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                     }
                     st.session_state["draft_tx_id"] = str(uuid.uuid4())
                     st.session_state.pop("weighed_payload", None)
+                    st.session_state.pop("_pending_cam_photo", None)
                     st.rerun()
                 else:
                     st.warning(result)
@@ -281,10 +304,11 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                     }
                     st.session_state["draft_tx_id"] = str(uuid.uuid4())
                     st.session_state.pop("weighed_payload", None)
+                    st.session_state.pop("_pending_cam_photo", None)
                     st.rerun()
                 elif status == "DUPLICATE":
                     st.warning(
-                        "Duplicate submission prevented: this transaction ID is already saved in SQLite."
+                        "Duplicate submission prevented: this transaction ID or identical collection entry is already saved in SQLite."
                     )
                 else:
                     st.error(status)

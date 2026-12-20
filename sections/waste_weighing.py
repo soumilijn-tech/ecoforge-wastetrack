@@ -10,6 +10,7 @@ import streamlit as st
 from config import (
     HIGH_WEIGHT_WARNING_KG,
     MAX_SINGLE_WEIGHT_KG,
+    SEGREGATION_ZONES,
     WASTE_CATEGORIES,
     get_category_meta,
     normalize_waste_category,
@@ -82,11 +83,21 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
     default_weight = float(previous_weight_data.get("measured_weight_kg") or 0.0)
 
     badges_html = " ".join(render_category_badge_html(cat) for cat in WASTE_CATEGORIES)
+    zone_cards_html = "".join(
+        f'<div style="background:{z["bg"]}; border:1px solid {z["border"]}; border-left:4px solid {z["color"]}; '
+        f'border-radius:8px; padding:0.45rem 0.65rem; font-size:0.8rem;">'
+        f'<strong style="color:{z["color"]};">{z["icon"]} {z["zone"]} Zone</strong> '
+        f'({z["categories"]}): <span style="color:#1F2933;">{z["description"]}</span></div>'
+        for z in SEGREGATION_ZONES
+    )
     st.markdown(
         f"""
-        <div style="margin:0.65rem 0 0.35rem 0;">
-            <div style="font-size:0.82rem; font-weight:700; color:#374151; margin-bottom:0.3rem;">
-                Waste Segregation Colour Legend:
+        <div style="margin:0.65rem 0 0.45rem 0;">
+            <div style="font-size:0.84rem; font-weight:700; color:#1F2933; margin-bottom:0.3rem;">
+                4-Colour Waste Segregation Guide (Green / Blue / Yellow / Red):
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:0.45rem; margin-bottom:0.5rem;">
+                {zone_cards_html}
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:0.35rem;">{badges_html}</div>
         </div>

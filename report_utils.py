@@ -104,6 +104,7 @@ def generate_pdf_report_bytes(
     records_df: pd.DataFrame,
     period_summaries: dict[str, pd.DataFrame],
     include_demo: bool = True,
+    period_label: str = "All Recorded Dates",
 ) -> bytes:
     """Render a structured industrial waste management PDF report using fpdf2."""
     pdf = FPDF(orientation="P", unit="mm", format="A4")
@@ -112,18 +113,18 @@ def generate_pdf_report_bytes(
 
     # Header bar
     pdf.set_fill_color(27, 94, 32)
-    pdf.rect(10, 10, 190, 22, style="F")
+    pdf.rect(10, 10, 190, 24, style="F")
     pdf.set_xy(14, 13)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 15)
-    pdf.cell(0, 7, _pdf_safe(f"{APP_NAME} - Supervisor Waste Report"), new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, _pdf_safe(f"{APP_NAME} - Industrial Waste Report"), new_x="LMARGIN", new_y="NEXT")
     pdf.set_x(14)
     pdf.set_font("Helvetica", "", 9)
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     pdf.cell(
         0,
         5,
-        _pdf_safe(f"{CONCEPT_SCOPE} | Generated: {generated_at}"),
+        _pdf_safe(f"{CONCEPT_SCOPE} | Reporting Period: {period_label} | Generated: {generated_at}"),
         new_x="LMARGIN",
         new_y="NEXT",
     )
@@ -171,41 +172,59 @@ def generate_pdf_report_bytes(
 
     # 1. KPI & Reuse / Recycling Tracker
     rr = summary["reuse_recycling"]
-    _section_title("1. Total Waste & Reuse / Recycling Summary")
+    _section_title("1. Waste Statistics & Reuse / Recycling Summary")
     _simple_table(
         ["Metric", "Value"],
         [
-            ["Total Recorded Waste", f"{summary['total_weight_kg']:.2f} kg ({summary['total_records']} records)"],
-            ["Reusable Waste (Broken Yarn, Fabric Cuttings)", f"{rr['reusable_kg']:.2f} kg ({rr['reusable_pct']:.1f}%)"],
-            ["Recyclable Waste (Short Jute Fibres, Jute Caddies)", f"{rr['recyclable_kg']:.2f} kg ({rr['recyclable_pct']:.1f}%)"],
-            ["Non-Reusable Waste (Rejected Products)", f"{rr['non_reusable_kg']:.2f} kg ({rr['non_reusable_pct']:.1f}%)"],
+            ["Reporting Period", period_label],
+            ["Total Waste Generated", f"{summary['total_weight_kg']:.2f} kg ({summary['total_records']} records)"],
+            ["Recycled Waste", f"{rr['recyclable_kg']:.2f} kg ({rr['recyclable_pct']:.1f}%)"],
+            ["Reusable Waste", f"{rr['reusable_kg']:.2f} kg ({rr['reusable_pct']:.1f}%)"],
+            ["Non-Reusable Waste", f"{rr['non_reusable_kg']:.2f} kg ({rr['non_reusable_pct']:.1f}%)"],
             ["Combined Recovery / Diversion Rate", f"{rr['diversion_rate_pct']:.1f}%"],
+            [
+                "Pending Waste Collection",
+                f"{summary.get('pending_pickup_count', 0)} batch(es), {summary.get('pending_pickup_kg', 0.0):.2f} kg",
+            ],
         ],
         [95, 95],
     )
     pdf.ln(4)
 
     # 2. Department-wise Summary
-    _section_title("2. Department-Wise Waste Breakdown")
+    _section_title("2. Department-Wise Waste & Recycling Summary")
     dept_rows = [
-        [r["department"], int(r["entries"]), f"{float(r['total_kg']):.2f} kg", f"{float(r.get('share_pct', 0)):.1f}%"]
+        [
+            r["department"],
+            int(r["entries"]),
+            f"{float(r['total_kg']):.2f} kg",
+            f"{float(r.get('recycled_kg', 0)):.2f} kg",
+            f"{float(r.get('reusable_kg', 0)):.2f} kg",
+            f"{float(r.get('recycling_pct', 0)):.1f}%",
+            f"{float(r.get('share_pct', 0)):.1f}%",
+        ]
         for _, r in summary["by_department"].iterrows()
     ]
-    _simple_table(["Department", "Entries", "Total Weight", "Share %"], dept_rows, [75, 30, 45, 40])
+    _simple_table(
+        ["Department", "Entries", "Total", "Recycled", "Reusable", "Recycle %", "Share %"],
+        dept_rows,
+        [44, 18, 28, 28, 28, 22, 22],
+    )
     pdf.ln(4)
 
-    # 3. Category Breakdown
-    _section_title("3. Waste Segregation Category Breakdown")
+    # 3. Category & Colour Zone Breakdown
+    _section_title("3. Jute Waste Categories & Colour-Coded Segregation")
     cat_rows = [
         [
             r["waste_category"],
+            get_category_meta(r["waste_category"]).get("zone_name", "N/A"),
             get_category_meta(r["waste_category"])["recovery_stream"],
             int(r["entries"]),
             f"{float(r['total_kg']):.2f} kg",
         ]
         for _, r in summary["by_category"].iterrows()
     ]
-    _simple_table(["Waste Category", "Stream", "Entries", "Total Weight"], cat_rows, [65, 45, 30, 50])
+    _simple_table(["Waste Category", "Zone", "Stream", "Entries", "Total Weight"], cat_rows, [56, 26, 38, 25, 45])
     pdf.ln(4)
 
     # 4. Daily / Weekly / Monthly Summaries
@@ -239,10 +258,11 @@ def generate_pdf_report_bytes(
     _simple_table(
         ["Alert Category", "Count", "Rule / Details"],
         [
-            ["High Waste Quantity", len(alerts["high_waste_alerts"]), f"Entries >= {alerts['threshold_kg']:.1f} kg"],
+            ["Excessive Single Batch", len(alerts["high_waste_alerts"]), f"Entries >= {alerts['threshold_kg']:.1f} kg"],
+            ["Daily Department Spikes", len(alerts.get("dept_spike_alerts", [])), f"Dept daily total >= {alerts['threshold_kg'] * 1.75:.1f} kg"],
             ["Pending Pickup Records", len(alerts["pending_pickup_alerts"]), "Records marked Pending Pickup"],
             ["Pending Offline Queue", alerts["pending_offline_count"], "Unsynced records in offline queue"],
-            ["Incomplete / Needs Verification", len(alerts["incomplete_alerts"]), "Missing notes/photo/operator or Needs Verification"],
+            ["Incomplete / Missing Records", len(alerts["incomplete_alerts"]), "Missing notes/photo/operator or Needs Verification"],
         ],
         [65, 25, 100],
     )
