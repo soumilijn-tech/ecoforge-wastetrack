@@ -7,7 +7,14 @@ from typing import Callable
 
 import streamlit as st
 
-from config import HIGH_WEIGHT_WARNING_KG, MAX_SINGLE_WEIGHT_KG, WASTE_CATEGORIES
+from config import (
+    HIGH_WEIGHT_WARNING_KG,
+    MAX_SINGLE_WEIGHT_KG,
+    WASTE_CATEGORIES,
+    get_category_meta,
+    normalize_waste_category,
+    render_category_badge_html,
+)
 from db import list_collection_points
 
 
@@ -64,13 +71,28 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
     )
 
     previous_weight_data = st.session_state.get("weighed_payload") or {}
-    default_category = previous_weight_data.get(
-        "waste_category", scanned.get("default_waste_category", WASTE_CATEGORIES[0])
+    default_category = normalize_waste_category(
+        previous_weight_data.get(
+            "waste_category", scanned.get("default_waste_category", WASTE_CATEGORIES[0])
+        )
     )
     if default_category not in WASTE_CATEGORIES:
         default_category = WASTE_CATEGORIES[0]
 
     default_weight = float(previous_weight_data.get("measured_weight_kg") or 0.0)
+
+    badges_html = " ".join(render_category_badge_html(cat) for cat in WASTE_CATEGORIES)
+    st.markdown(
+        f"""
+        <div style="margin:0.65rem 0 0.35rem 0;">
+            <div style="font-size:0.82rem; font-weight:700; color:#374151; margin-bottom:0.3rem;">
+                Waste Segregation Colour Legend:
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:0.35rem;">{badges_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.write("")
     with st.form("waste_weighing_form"):
@@ -80,7 +102,11 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
                 "Waste Category",
                 options=WASTE_CATEGORIES,
                 index=WASTE_CATEGORIES.index(default_category),
-                help="Select one of the five jute mill waste streams.",
+                help="Select one of the five colour-coded jute mill waste streams.",
+            )
+            cat_meta = get_category_meta(waste_category)
+            st.caption(
+                f"Segregation Stream: **{cat_meta['recovery_stream']}** — {cat_meta['handling_hint']}"
             )
         with c2:
             measured_weight = st.number_input(

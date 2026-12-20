@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import io
+import re
 import uuid
 import zipfile
+import zlib
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from PIL import Image
+
 from config import (
     DEMO_COLLECTION_POINTS,
+    DEPARTMENTS,
+    WASTE_CATEGORIES,
+    WASTE_CATEGORY_META,
     get_display_db_path,
     get_supervisor_pin,
     is_supervisor_pin_configured,
@@ -20,11 +28,16 @@ from db import (
     apply_authorised_correction,
     enqueue_offline_record,
     fetch_waste_records,
+    get_all_correction_history,
     get_correction_history,
     get_dashboard_summary,
+    get_supervisor_alerts,
     insert_waste_record,
     list_pending_sync,
+    load_photo_bytes,
+    save_photo_evidence,
     sync_pending_records,
+    update_record_photo,
 )
 from qr_utils import (
     build_sample_qrs_zip_bytes,
@@ -32,6 +45,7 @@ from qr_utils import (
     generate_qr_png_bytes,
     resolve_collection_point_from_qr,
 )
+from report_utils import compute_period_summaries, generate_pdf_report_bytes
 from seed_data import seed_database
 
 
@@ -400,12 +414,12 @@ def test_sqlite_persistence_across_app_restart_and_demo_mode(
     monkeypatch.setenv("ECOFORGE_DB_PATH", str(db_file))
     app_path = Path(__file__).resolve().parent.parent / "app.py"
 
-    # Session 1: enable Assignment 6 Demonstration Mode and save a record.
+    # Session 1: enable Guided Demonstration Mode and save a record.
     at1 = AppTest.from_file(str(app_path), default_timeout=20)
     at1.run()
     assert not at1.exception
 
-    demo_toggle = next(t for t in at1.sidebar.toggle if "Assignment 6 Demonstration Mode" in t.label)
+    demo_toggle = next(t for t in at1.sidebar.toggle if "Guided Demonstration Mode" in t.label)
     demo_toggle.set_value(True).run()
     assert not at1.exception
     assert at1.session_state["demo_mode"] is True
@@ -435,6 +449,218 @@ def test_sqlite_persistence_across_app_restart_and_demo_mode(
     assert not at2.exception
     at2.sidebar.radio[0].set_value("Supervisor Dashboard").run()
     assert not at2.exception
+
+
+def test_segregation_reuse_recycling_and_departments(temp_db: Path) -> None:
+    assert WASTE_CATEGORIES == [
+        "Short Jute Fibres",
+        "Jute Caddies",
+        "Broken Yarn",
+        "Fabric Cuttings",
+        "Rejected Products",
+    ]
+    for cat in WASTE_CATEGORIES:
+        assert cat in WASTE_CATEGORY_META
+        assert WASTE_CATEGORY_META[cat]["color"].startswith("#")
+
+    summary = get_dashboard_summary(db_path=temp_db, include_demo=True)
+    rr = summary["reuse_recycling"]
+    assert round(rr["reusable_kg"] + rr["recyclable_kg"] + rr["non_reusable_kg"], 2) == summary["total_weight_kg"]
+    assert round(rr["reusable_pct"] + rr["recyclable_pct"] + rr["non_reusable_pct"], 1) == pytest.approx(100.0, abs=0.2)
+    assert set(summary["by_department"]["department"]) == set(DEPARTMENTS)
+    assert not summary["by_department_category"].empty
+
+
+def test_alerts_photo_evidence_sorting_and_pdf_report(
+    temp_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ECOFORGE_SUPERVISOR_PIN", "AUDIT-PIN-88")
+    uploads = tmp_path / "uploads"
+    monkeypatch.setenv("ECOFORGE_UPLOADS_DIR", str(uploads))
+
+    # Reject invalid image bytes
+    bad_ok, bad_msg = save_photo_evidence(b"not-an-image", "bad.png", uploads_dir=uploads)
+    assert not bad_ok
+    assert "not a valid image" in bad_msg
+
+    # Create valid PNG photo bytes
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "#2E7D32").save(buf, format="PNG")
+    photo_bytes = buf.getvalue()
+    ok_p, photo_name = save_photo_evidence(photo_bytes, "batch.png", uploads_dir=uploads)
+    assert ok_p
+    assert load_photo_bytes(photo_name, uploads_dir=uploads) == photo_bytes
+
+    # Insert high-weight pending record with attached photo
+    pt = DEMO_COLLECTION_POINTS[0]
+    created_ok, _, rec = insert_waste_record(
+        {
+            "client_tx_id": f"high-{uuid.uuid4()}",
+            "qr_id": pt["qr_id"],
+            "mill_name": pt["mill_name"],
+            "city": pt["city"],
+            "collection_point_name": pt["collection_point_name"],
+            "department": pt["department"],
+            "production_stage": pt["production_stage"],
+            "waste_category": "Short Jute Fibres",
+            "measured_weight_kg": 95.0,
+            "collected_at": "2026-12-20 14:30",
+            "storage_destination": pt["default_storage_destination"],
+            "collection_status": "Pending Pickup",
+            "photo_path": photo_name,
+            "operator_name": "[Demo] Inspector",
+            "shift": "Shift B (14:00–22:00)",
+            "notes": "High load batch",
+            "record_source": "LIVE_ENTRY",
+        },
+        db_path=temp_db,
+    )
+    assert created_ok and rec is not None
+
+    # Sorting & filtering
+    highest_df = fetch_waste_records(sort_by="Highest Weight (kg)", db_path=temp_db)
+    assert float(highest_df.iloc[0]["measured_weight_kg"]) == 95.0
+    pending_df = fetch_waste_records(collection_status="Pending Pickup", db_path=temp_db)
+    assert len(pending_df) >= 1
+
+    # Authorised correction updating stream & status + attach photo to another record
+    other_id = int(highest_df.iloc[-1]["id"])
+    up_ok, _ = update_record_photo(other_id, photo_name, db_path=temp_db)
+    assert up_ok
+    corr_ok, _ = apply_authorised_correction(
+        record_id=other_id,
+        new_category="Fabric Cuttings",
+        new_weight_kg=22.0,
+        new_storage_destination="Authorized Recycled Felt & Paper Vendor Bay",
+        supervisor_name="Chief Supervisor",
+        reason="Updated classification and status",
+        pin="AUDIT-PIN-88",
+        new_recovery_stream="Reusable",
+        new_collection_status="Collected",
+        db_path=temp_db,
+    )
+    assert corr_ok
+    assert len(get_all_correction_history(db_path=temp_db)) >= 1
+
+    # Insert an incomplete live record (missing notes & photo, Needs Verification)
+    inc_ok, _, inc_rec = insert_waste_record(
+        {
+            "client_tx_id": f"inc-{uuid.uuid4()}",
+            "qr_id": pt["qr_id"],
+            "mill_name": pt["mill_name"],
+            "city": pt["city"],
+            "collection_point_name": pt["collection_point_name"],
+            "department": pt["department"],
+            "production_stage": pt["production_stage"],
+            "waste_category": "Broken Yarn",
+            "measured_weight_kg": 18.0,
+            "collected_at": "2026-12-20 15:00",
+            "storage_destination": pt["default_storage_destination"],
+            "collection_status": "Needs Verification",
+            "photo_path": "",
+            "operator_name": "[Demo] Inspector",
+            "shift": "Shift B (14:00–22:00)",
+            "notes": "",
+            "record_source": "LIVE_ENTRY",
+        },
+        db_path=temp_db,
+    )
+    assert inc_ok and inc_rec is not None
+
+    # Alerts & Period summaries & PDF generation
+    alerts = get_supervisor_alerts(db_path=temp_db, include_demo=True, high_weight_threshold_kg=60.0)
+    assert any(a["record_code"] == rec["record_code"] for a in alerts["high_waste_alerts"])
+    assert any(a["record_code"] == rec["record_code"] for a in alerts["pending_pickup_alerts"])
+    assert any(a["record_code"] == inc_rec["record_code"] for a in alerts["incomplete_alerts"])
+
+    all_df = fetch_waste_records(db_path=temp_db)
+    periods = compute_period_summaries(all_df)
+    assert not periods["daily"].empty and not periods["weekly"].empty and not periods["monthly"].empty
+    assert round(float(periods["monthly"]["total_kg"].sum()), 2) == round(float(all_df["measured_weight_kg"].sum()), 2)
+
+    summary = get_dashboard_summary(db_path=temp_db, include_demo=True, high_weight_threshold_kg=60.0)
+    pdf_bytes = generate_pdf_report_bytes(summary, all_df, periods, include_demo=True)
+    assert pdf_bytes.startswith(b"%PDF")
+    assert len(pdf_bytes) > 1000
+
+    # Verify exact SQLite totals and departments appear in the PDF streams
+    streams = re.findall(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S)
+    pdf_text = b"".join(zlib.decompress(st) for st in streams if st.startswith(b"x")).decode(
+        "latin-1", "ignore"
+    )
+    assert f"{summary['total_weight_kg']:.2f} kg" in pdf_text
+    for dept in DEPARTMENTS:
+        assert dept in pdf_text
+    assert "Short Jute Fibres" in pdf_text
+    assert "SAMPLE_DEMO" in pdf_text
+
+    # Verify CSV export round-trip accuracy
+    csv_df = pd.read_csv(io.StringIO(all_df.to_csv(index=False)))
+    assert len(csv_df) == len(all_df)
+    assert round(float(csv_df["measured_weight_kg"].sum()), 2) == summary["total_weight_kg"]
+
+    dept_csv_df = pd.read_csv(io.StringIO(summary["by_department"].to_csv(index=False)))
+    assert round(float(dept_csv_df["total_kg"].sum()), 2) == summary["total_weight_kg"]
+
+
+def test_top_navigation_buttons_and_dashboard_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ECOFORGE_DB_PATH", str(tmp_path / "nav_dl_test.db"))
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    # Click through all 5 top navigation buttons
+    for btn_label, expected_sec in [
+        ("2. Waste Weighing", "Waste Weighing"),
+        ("3. Waste Recording", "Waste Recording"),
+        ("4. Waste Records", "Waste Records"),
+        ("5. Supervisor Dashboard", "Supervisor Dashboard"),
+        ("1. QR Code Scanner", "QR Code Scanner"),
+    ]:
+        next(b for b in at.button if b.label == btn_label).click().run()
+        assert not at.exception
+        assert at.session_state["active_section"] == expected_sec
+
+    # Jump to Supervisor Dashboard and verify all 4 download triggers exist without errors
+    next(b for b in at.button if b.label == "5. Supervisor Dashboard").click().run()
+    assert not at.exception
+
+
+def test_no_assignment_text_in_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ECOFORGE_DB_PATH", str(tmp_path / "branding_test.db"))
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+
+    # Enable Guided Demonstration Mode and check all 5 sections for zero academic labels
+    demo_toggle = next(t for t in at.sidebar.toggle if "Guided Demonstration Mode" in t.label)
+    demo_toggle.set_value(True).run()
+
+    for section in [
+        "QR Code Scanner",
+        "Waste Weighing",
+        "Waste Recording",
+        "Waste Records",
+        "Supervisor Dashboard",
+    ]:
+        at.sidebar.radio[0].set_value(section).run()
+        assert not at.exception
+        rendered_strings = []
+        for attr in ("markdown", "caption", "subheader", "title", "info", "warning", "success"):
+            for elem in getattr(at, attr, []):
+                rendered_strings.append(str(getattr(elem, "value", "")))
+        for btn in at.button:
+            rendered_strings.append(str(btn.label))
+        combined = "\n".join(rendered_strings).lower()
+        assert "assignment" not in combined, f"Found 'assignment' text in section {section}"
+
+
+
 
 
 

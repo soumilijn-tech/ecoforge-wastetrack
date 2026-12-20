@@ -6,6 +6,8 @@ __pycache__/
 *.db-shm
 *.sqlite
 *.sqlite3
+data/uploads/*
+!data/uploads/.gitkeep
 .venv/
 venv/
 env/

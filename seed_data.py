@@ -17,18 +17,18 @@ from qr_utils import ensure_sample_qr_files
 # Synthetic sample records representing 6 days of demonstration mill entries.
 # Strictly labelled SAMPLE_DEMO; never represents real factory measurements.
 _SAMPLE_ENTRIES = [
-    ("demo-seed-001", "JM-KOL-01", "Short Fibres", 42.5, 5, "09:15", "Shift A (06:00–14:00)", "[Demo] Operator A. Sen"),
-    ("demo-seed-002", "JM-KOL-02", "Broken Yarn", 28.0, 5, "14:40", "Shift B (14:00–22:00)", "[Demo] Operator R. Das"),
-    ("demo-seed-003", "JM-HWH-01", "Short Fibres", 51.2, 4, "10:20", "Shift A (06:00–14:00)", "[Demo] Operator S. Mondal"),
-    ("demo-seed-004", "JM-KOL-03", "Jute Caddies", 64.8, 4, "16:05", "Shift B (14:00–22:00)", "[Demo] Operator P. Roy"),
-    ("demo-seed-005", "JM-HWH-03", "Rejected Products", 19.4, 3, "11:30", "Shift A (06:00–14:00)", "[Demo] Operator K. Pal"),
-    ("demo-seed-006", "JM-KOL-04", "Fabric Cuttings", 33.7, 3, "15:50", "Shift B (14:00–22:00)", "[Demo] Operator B. Ghosh"),
-    ("demo-seed-007", "JM-HWH-02", "Broken Yarn", 24.6, 2, "08:45", "Shift A (06:00–14:00)", "[Demo] Operator M. Paul"),
-    ("demo-seed-008", "JM-HWH-04", "Jute Caddies", 58.3, 2, "18:10", "Shift B (14:00–22:00)", "[Demo] Operator T. Saha"),
-    ("demo-seed-009", "JM-KOL-01", "Short Fibres", 39.0, 1, "10:05", "Shift A (06:00–14:00)", "[Demo] Operator A. Sen"),
-    ("demo-seed-010", "JM-KOL-04", "Fabric Cuttings", 29.5, 1, "17:25", "Shift B (14:00–22:00)", "[Demo] Operator B. Ghosh"),
-    ("demo-seed-011", "JM-HWH-04", "Jute Caddies", 47.9, 0, "09:30", "Shift A (06:00–14:00)", "[Demo] Operator T. Saha"),
-    ("demo-seed-012", "JM-HWH-03", "Rejected Products", 15.8, 0, "11:45", "Shift A (06:00–14:00)", "[Demo] Operator K. Pal"),
+    ("demo-seed-001", "JM-KOL-01", "Short Jute Fibres", 42.5, 5, "09:15", "Shift A (06:00–14:00)", "[Demo] Operator A. Sen", "Collected"),
+    ("demo-seed-002", "JM-KOL-02", "Broken Yarn", 28.0, 5, "14:40", "Shift B (14:00–22:00)", "[Demo] Operator R. Das", "Collected"),
+    ("demo-seed-003", "JM-HWH-01", "Short Jute Fibres", 51.2, 4, "10:20", "Shift A (06:00–14:00)", "[Demo] Operator S. Mondal", "Collected"),
+    ("demo-seed-004", "JM-KOL-03", "Jute Caddies", 64.8, 4, "16:05", "Shift B (14:00–22:00)", "[Demo] Operator P. Roy", "Collected"),
+    ("demo-seed-005", "JM-HWH-03", "Rejected Products", 19.4, 3, "11:30", "Shift A (06:00–14:00)", "[Demo] Operator K. Pal", "Collected"),
+    ("demo-seed-006", "JM-KOL-04", "Fabric Cuttings", 33.7, 3, "15:50", "Shift B (14:00–22:00)", "[Demo] Operator B. Ghosh", "Collected"),
+    ("demo-seed-007", "JM-HWH-02", "Broken Yarn", 24.6, 2, "08:45", "Shift A (06:00–14:00)", "[Demo] Operator M. Paul", "Collected"),
+    ("demo-seed-008", "JM-HWH-04", "Jute Caddies", 58.3, 2, "18:10", "Shift B (14:00–22:00)", "[Demo] Operator T. Saha", "Collected"),
+    ("demo-seed-009", "JM-KOL-01", "Short Jute Fibres", 39.0, 1, "10:05", "Shift A (06:00–14:00)", "[Demo] Operator A. Sen", "Collected"),
+    ("demo-seed-010", "JM-KOL-04", "Fabric Cuttings", 29.5, 1, "17:25", "Shift B (14:00–22:00)", "[Demo] Operator B. Ghosh", "Pending Pickup"),
+    ("demo-seed-011", "JM-HWH-04", "Jute Caddies", 47.9, 0, "09:30", "Shift A (06:00–14:00)", "[Demo] Operator T. Saha", "Collected"),
+    ("demo-seed-012", "JM-HWH-03", "Rejected Products", 15.8, 0, "11:45", "Shift A (06:00–14:00)", "[Demo] Operator K. Pal", "Needs Verification"),
 ]
 
 
@@ -59,6 +59,7 @@ def seed_database(
             hhmm,
             shift,
             operator,
+            status,
         ) in _SAMPLE_ENTRIES:
             pt = point_map[qr_id]
             collected_date = (today - timedelta(days=days_ago)).isoformat()
@@ -77,7 +78,8 @@ def seed_database(
                     "storage_destination": pt["default_storage_destination"],
                     "operator_name": operator,
                     "shift": shift,
-                    "notes": "[SAMPLE DEMONSTRATION DATA] Synthetic entry for Assignment 6 prototype review.",
+                    "collection_status": status,
+                    "notes": "[SAMPLE DEMONSTRATION DATA] Synthetic sample entry for system demonstration.",
                     "record_source": "SAMPLE_DEMO",
                 },
                 db_path=db_path,

@@ -1,37 +1,37 @@
 # ECOFORGE – WasteTrack
-**QR Code-Based Industrial Waste Tracking System for Jute Mills in Kolkata & Howrah, West Bengal**
+**Smart Industrial Waste Management & Monitoring System**
 
-ECOFORGE – WasteTrack is a Streamlit and SQLite working prototype built for **Assignment 4** (selected concept) and **Assignment 6** (interactive prototype & deployment readiness).
+ECOFORGE – WasteTrack is a Streamlit and SQLite industrial waste tracking platform built for QR-code-based waste monitoring across jute mill production lines in Kolkata and Howrah, West Bengal.
 
 ## Main Workflow
 `QR Scanning` -> `Waste Weighing` -> `Mobile Recording` -> `Data Storage (SQLite)` -> `Supervisor Review`
 
 ## 5 Application Sections
-With a compact Home overview banner at the top of the interface and an optional **Assignment 6 Demonstration Mode** toggle in the sidebar for live walkthroughs (`QR Scan -> Waste Weighing -> Waste Recording -> Database Storage -> Supervisor Dashboard`):
+With a compact Home overview banner at the top of the interface and an optional **Guided Demonstration Mode** toggle in the sidebar for live walkthroughs (`QR Scan -> Waste Weighing -> Waste Recording -> Database Storage -> Supervisor Dashboard`):
 1. **QR Code Scanner**: Decodes QR codes from camera capture or uploaded images using OpenCV (`cv2.QRCodeDetector`), provides downloadable sample QR PNGs and a bulk ZIP download (`ecoforge_sample_qr_codes.zip`) for Kolkata & Howrah jute mill points, and provides manual QR ID fallback.
-2. **Waste Weighing**: Enforces manual weighing-scale entry in kilograms (`kg`) and category selection (`Short Fibres`, `Jute Caddies`, `Broken Yarn`, `Fabric Cuttings`, `Rejected Products`). QR codes identify collection points only and never measure weight.
-3. **Waste Recording**: Mobile-responsive submission form with collection date/time, department, production stage, and storage destination. Includes the **Simulated Offline Mode** unexpected scenario with a pending-record queue and duplicate-prevention sync.
-4. **Waste Records**: Searchable, multi-filter SQLite record browser (`City`, `Department`, `Waste Category`, `Record Source`, `Date Range`), individual record detail inspector, and **Authorised Record Corrections** with an immutable audit trail (PIN configured via `ECOFORGE_SUPERVISOR_PIN` environment variable).
-5. **Supervisor Dashboard**: Consolidated KPIs, interactive Plotly charts (Department-wise quantity, Waste category breakdown, Kolkata vs. Howrah mill comparison, Daily trend), recent records, and downloadable CSV reports.
+2. **Waste Weighing**: Colour-coded Waste Segregation legend (`Short Jute Fibres`, `Jute Caddies`, `Broken Yarn`, `Fabric Cuttings`, `Rejected Products`), actual weighing-scale entry in kilograms (`kg`), and recovery stream guidance. QR codes identify collection points only and never measure weight.
+3. **Waste Recording**: Mobile-responsive submission form with collection date/time, department, production stage, storage destination, `Recovery Stream` (`Reusable`, `Recyclable`, `Non-Reusable`), `Collection Status` (`Collected`, `Pending Pickup`, `Needs Verification`), and **Photo Evidence** upload (`PNG`/`JPG`). Includes the **Simulated Offline Mode** unexpected scenario with a pending-record queue and duplicate-prevention sync.
+4. **Waste Records**: Searchable, multi-filter SQLite record browser (`City`, `Department`, `Waste Category`, `Recovery Stream`, `Collection Status`, `Record Source`, `Date Range`), date/weight sorting, individual record detail inspector with attached photo evidence viewer, and **Authorised Record Corrections** with full **Edit History** audit log (PIN configured via `ECOFORGE_SUPERVISOR_PIN`).
+5. **Supervisor Dashboard**: **Reuse & Recycling Tracker** (`Reusable %`, `Recyclable %`, `Non-Reusable %`, Diversion Rate), **Department-wise Analytics** (`Fibre Preparation`, `Spinning`, `Weaving`, `Cutting`), **Supervisor Alert Centre** (high waste, pending collections, incomplete records), **Daily/Weekly/Monthly** summary tabs, interactive Plotly charts, and downloadable **PDF & CSV** reports.
 
 ## Data Accuracy & Demonstration Data Policy
 - Every seeded mill name and preloaded measurement is clearly labelled `[Demo]` / `SAMPLE_DEMO`.
 - Sample demonstration data is **never** presented as real factory measurements and can be toggled off in the Supervisor Dashboard or filtered out in Waste Records.
 - QR codes only identify a collection point (`qr_id`, mill, city, department, production stage). All weights must come from an actual weighing scale reading.
 
-## Assignment 6 Prototype Documentation
-### Unexpected Situation: Simulated Offline Connectivity
-- **Prototype behaviour:** Toggling **Simulate Offline Mode** in the sidebar pauses direct writes to `waste_records` and stores submissions in `pending_sync_queue` in SQLite.
+## Operational Scope & Offline Resilience
+### Simulated Offline Connectivity
+- **Behaviour:** Toggling **Simulate Offline Mode** in the sidebar pauses direct writes to `waste_records` and stores submissions in `pending_sync_queue` in SQLite.
 - **Sync & duplicate prevention:** Returning to **Online** mode enables **Sync Pending Records**, which inserts queued items into `waste_records` marked `OFFLINE_SYNCED` and skips duplicates via unique `client_tx_id` enforcement.
-- **Clear distinction:** This is a **simulated offline queue** inside Streamlit for prototype demonstration; genuine offline field operation would require a browser Service Worker / IndexedDB local store or native mobile SQLite cache because standard Streamlit sessions depend on an active WebSocket server connection.
+- **Clear distinction:** This is an in-app **simulated offline queue** inside Streamlit; genuine offline field operation would require a browser Service Worker / IndexedDB local store or native mobile SQLite cache because standard Streamlit sessions depend on an active WebSocket server connection.
 
-### Prototype Assumptions
+### Operational Assumptions
 - Each jute mill collection bin/station has a weather-resistant printed QR code registered in `collection_points`.
 - A calibrated floor or platform weighing scale is located near each collection station, and the operator enters the observed weight manually.
-- Prototype supervisor corrections validate against `ECOFORGE_SUPERVISOR_PIN` configured via Streamlit Secrets (`.streamlit/secrets.toml` locally or **App Settings → Secrets** on Streamlit Community Cloud) or OS environment variables. No PIN is hardcoded in source files.
+- Supervisor record corrections validate against `ECOFORGE_SUPERVISOR_PIN` configured via Streamlit Secrets (`.streamlit/secrets.toml` locally or **App Settings → Secrets** on Streamlit Community Cloud) or OS environment variables. No PIN is hardcoded in source files.
 
 ### Included vs. Excluded Features
-- **Included:** OpenCV QR image/camera decoding, sample QR code generation (PNG & ZIP download), manual fallback, 5 jute waste categories, SQLite storage, search & filter, authorised audit corrections, simulated offline queue + deduplicated sync, Assignment 6 Demonstration Mode, Plotly charts, CSV export, Streamlit Community Cloud & Render config.
+- **Included:** OpenCV QR image/camera decoding, sample QR code generation (PNG & ZIP download), manual fallback, 5 jute waste categories with colour coding, SQLite storage, search & filter, authorised audit corrections, simulated offline queue + deduplicated sync, Guided Demonstration Mode, Plotly charts, PDF & CSV daily/weekly/monthly export, Streamlit Community Cloud & Render config.
 - **Excluded:** Bluetooth/RS-232 automated weighing scale hardware integration, production SSO/RBAC authentication server, native offline PWA IndexedDB caching, external ERP integration.
 
 ## Local Setup & Testing

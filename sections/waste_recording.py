@@ -9,11 +9,18 @@ from typing import Callable
 import streamlit as st
 
 from config import (
+    COLLECTION_STATUSES,
+    DEPARTMENTS,
     HIGH_WEIGHT_WARNING_KG,
     MAX_SINGLE_WEIGHT_KG,
+    RECOVERY_STREAMS,
     SHIFTS,
     STORAGE_DESTINATIONS,
     WASTE_CATEGORIES,
+    get_category_meta,
+    normalize_department,
+    normalize_waste_category,
+    render_category_badge_html,
 )
 from db import (
     clear_synced_queue_history,
@@ -21,6 +28,7 @@ from db import (
     insert_waste_record,
     list_collection_points,
     list_pending_sync,
+    save_photo_evidence,
     sync_pending_records,
 )
 
@@ -87,13 +95,15 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
     if "draft_tx_id" not in st.session_state:
         st.session_state["draft_tx_id"] = str(uuid.uuid4())
 
-    default_category = (
+    default_category = normalize_waste_category(
         weighed["waste_category"]
         if weighed and weighed.get("qr_id") == active_point["qr_id"]
         else active_point["default_waste_category"]
     )
     if default_category not in WASTE_CATEGORIES:
         default_category = WASTE_CATEGORIES[0]
+
+    default_stream = get_category_meta(default_category)["recovery_stream"]
 
     default_weight = (
         float(weighed["measured_weight_kg"])
@@ -107,7 +117,13 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
             "Please verify tare weight on the scale before submitting."
         )
 
-    dept_options = sorted({p["department"] for p in points})
+    st.markdown(
+        f"<div style='margin-bottom:0.5rem;'>Active Segregation Preview: {render_category_badge_html(default_category)}</div>",
+        unsafe_allow_html=True,
+    )
+
+    dept_options = list(dict.fromkeys([*DEPARTMENTS, *(normalize_department(p["department"]) for p in points)]))
+    active_dept = normalize_department(active_point["department"])
     stage_options = sorted({p["production_stage"] for p in points})
 
     with st.form("waste_recording_form"):
@@ -118,10 +134,16 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                 options=WASTE_CATEGORIES,
                 index=WASTE_CATEGORIES.index(default_category),
             )
+            recovery_stream = st.selectbox(
+                "Reuse / Recycling Classification",
+                options=RECOVERY_STREAMS,
+                index=RECOVERY_STREAMS.index(default_stream),
+                help="Auto-matched to waste category; adjust only if contamination changes recovery potential.",
+            )
             department = st.selectbox(
                 "Department",
                 options=dept_options,
-                index=dept_options.index(active_point["department"]),
+                index=dept_options.index(active_dept),
             )
             collection_date = st.date_input(
                 "Collection Date",
@@ -147,6 +169,12 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                 step=0.5,
                 format="%.2f",
             )
+            collection_status = st.selectbox(
+                "Collection Status",
+                options=COLLECTION_STATUSES,
+                index=0,
+                help="Mark Pending Pickup if waste bin still awaits transport, or Needs Verification for supervisor check.",
+            )
             production_stage = st.selectbox(
                 "Production Stage",
                 options=stage_options,
@@ -170,6 +198,12 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                 placeholder="e.g., Moisture checked, bundled for fibre recovery",
             )
 
+        photo_file = st.file_uploader(
+            "Photo Evidence of Collected Waste (Optional PNG/JPG)",
+            type=["png", "jpg", "jpeg"],
+            help="Attach a photograph of the weighed jute waste batch for supervisor verification.",
+        )
+
         submit_label = (
             "Queue Record (Simulated Offline)"
             if is_offline
@@ -187,6 +221,16 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
         elif not operator_name.strip():
             st.error("Operator / Recorder name is required.")
         else:
+            saved_photo_name = ""
+            if photo_file is not None:
+                ok_photo, photo_res = save_photo_evidence(
+                    photo_file.getvalue(), photo_file.name
+                )
+                if not ok_photo:
+                    st.error(photo_res)
+                    return
+                saved_photo_name = photo_res
+
             collected_at = f"{collection_date.isoformat()} {collection_time.strftime('%H:%M')}"
             record_payload = {
                 "client_tx_id": st.session_state["draft_tx_id"],
@@ -197,9 +241,12 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                 "department": department,
                 "production_stage": production_stage,
                 "waste_category": waste_category,
+                "recovery_stream": recovery_stream,
                 "measured_weight_kg": round(float(measured_weight), 2),
                 "collected_at": collected_at,
                 "storage_destination": storage_destination,
+                "collection_status": collection_status,
+                "photo_path": saved_photo_name,
                 "operator_name": operator_name.strip(),
                 "shift": shift,
                 "notes": notes.strip(),

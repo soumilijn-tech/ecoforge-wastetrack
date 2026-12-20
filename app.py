@@ -174,7 +174,7 @@ def _init_app_state() -> None:
 
 
 def _reset_demo_walkthrough() -> None:
-    """Reset transient workflow session state to restart the Assignment 6 demo cleanly."""
+    """Reset transient workflow session state to restart the guided walkthrough cleanly."""
     for key in [
         "scanned_point",
         "scan_method",
@@ -192,7 +192,7 @@ def _reset_demo_walkthrough() -> None:
 def _render_sidebar() -> str:
     with st.sidebar:
         st.markdown(f"### ♻️ {APP_NAME}")
-        st.caption(CONCEPT_SCOPE)
+        st.caption(APP_TAGLINE)
         st.divider()
 
         selected_section = st.radio(
@@ -219,21 +219,21 @@ def _render_sidebar() -> str:
             st.success(f"ONLINE • SQLite Ready (Pending Queue: {pending_count})")
 
         st.divider()
-        st.markdown("**Presentation Walkthrough**")
+        st.markdown("**Walkthrough Controls**")
         st.toggle(
-            "Assignment 6 Demonstration Mode",
+            "Guided Demonstration Mode",
             key="demo_mode",
-            help="Displays a guided 5-step presenter bar and live completion tracker for Assignment 6.",
+            help="Displays a guided 5-step workflow bar and live completion tracker.",
         )
 
         st.divider()
-        with st.expander("Assignment 6 Prototype Scope"):
+        with st.expander("System Capabilities & Scope"):
             st.markdown(
                 """
-                - **Journey:** QR Scan → Weighing → Recording → SQLite Storage → Supervisor Review
-                - **Unexpected Situation:** Simulated offline queue with sync & duplicate ID checks
-                - **Included:** OpenCV QR decode, sample QR PNG/ZIP downloads, manual fallback, scale weight validation, authorised audit corrections, Plotly charts, CSV export
-                - **Excluded:** Live IoT scale hardware API, real ERP/mill database feeds, native PWA service worker offline cache
+                - **Workflow:** QR Scan → Weighing → Recording → SQLite Storage → Supervisor Review
+                - **Offline Continuity:** In-app pending queue with sync & duplicate transaction checks
+                - **Modules:** OpenCV QR decode, sample QR PNG/ZIP downloads, manual fallback, colour-coded waste segregation, reuse & recycling percentages, 4-department analytics, supervisor alerts, photo evidence upload, authorised audit edit history, Plotly charts, PDF & CSV daily/weekly/monthly reports
+                - **External Integrations:** Live scale RS-232/Bluetooth hardware APIs and enterprise ERP/SSO connectors are excluded from this standalone deployment
                 - **Supervisor PIN:** Configured via `ECOFORGE_SUPERVISOR_PIN` (Streamlit Secrets or env var)
                 """
             )
@@ -254,18 +254,29 @@ def _render_compact_home_overview(active_section: str) -> None:
     st.markdown(
         f"""
         <div class="ecoforge-banner">
-            <h2>{APP_NAME} &mdash; {APP_TAGLINE}</h2>
+            <h2>♻️ {APP_NAME}</h2>
+            <p style="font-size:1rem; font-weight:600; color:#FFFFFF; margin-top:0.2rem;">{APP_TAGLINE}</p>
             <p>{CONCEPT_SCOPE} &bull; Workflow: QR Scanning &rarr; Waste Weighing &rarr; Mobile Recording &rarr; Data Storage &rarr; Supervisor Review</p>
-            <span class="ecoforge-pill">PROTOTYPE &bull; INCLUDES CLEARLY LABELLED SAMPLE DEMONSTRATION DATA</span>
+            <span class="ecoforge-pill">INDUSTRIAL OPERATIONS PLATFORM &bull; SAMPLE DEMONSTRATION DATA LABELLED</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Recorded Waste", f"{summary['total_weight_kg']:,.2f} kg")
+    rr = summary["reuse_recycling"]
+    alerts = summary["alerts"]
+    m1.metric(
+        "Total Recorded Waste",
+        f"{summary['total_weight_kg']:,.2f} kg",
+        delta=f"{rr['diversion_rate_pct']:.1f}% Reusable/Recyclable",
+        delta_color="off",
+    )
     m2.metric("Saved SQLite Entries", summary["total_records"])
-    m3.metric("Pending Offline Queue", summary["pending_sync_count"])
+    m3.metric(
+        "Pending Sync / Alerts",
+        f"{summary['pending_sync_count']} / {alerts['total_alerts']}",
+    )
     m4.metric("Latest Entry", latest_value, delta=latest_delta, delta_color="off")
 
     nav_cols = st.columns(len(WORKFLOW_SECTIONS))
@@ -292,7 +303,7 @@ _DEMO_TALKING_POINTS = {
 }
 
 
-def _render_assignment6_demo_bar(active_section: str) -> None:
+def _render_guided_demo_bar(active_section: str) -> None:
     if not st.session_state.get("demo_mode"):
         return
 
@@ -330,7 +341,7 @@ def _render_assignment6_demo_bar(active_section: str) -> None:
     st.markdown(
         f"""
         <div class="ecoforge-demo-strip">
-            <strong style="color:#1B5E20;">Assignment 6 Demonstration Mode</strong>
+            <strong style="color:#1B5E20;">Guided Demonstration Mode</strong>
             <span style="font-size:0.86rem; color:#374151;"> &mdash; {_DEMO_TALKING_POINTS[active_section]}</span>
             <div class="ecoforge-step-row">{''.join(pills_html)}</div>
         </div>
@@ -343,10 +354,10 @@ def _render_assignment6_demo_bar(active_section: str) -> None:
     with c_next:
         if current_idx < len(WORKFLOW_SECTIONS) - 1:
             next_sec = WORKFLOW_SECTIONS[current_idx + 1]
-            if st.button(f"Demo Next Step: {current_idx + 2}. {next_sec} →", use_container_width=True):
+            if st.button(f"Next Workflow Step: {current_idx + 2}. {next_sec} →", use_container_width=True):
                 navigate_to(next_sec)
         else:
-            if st.button("Demo Complete — Restart at Step 1", use_container_width=True):
+            if st.button("Walkthrough Complete — Restart at Step 1", use_container_width=True):
                 navigate_to(WORKFLOW_SECTIONS[0])
     with c_reset:
         if st.button("Reset Demo Workflow State", use_container_width=True):
@@ -358,7 +369,7 @@ def main() -> None:
     _init_app_state()
     active_section = _render_sidebar()
     _render_compact_home_overview(active_section)
-    _render_assignment6_demo_bar(active_section)
+    _render_guided_demo_bar(active_section)
 
     if active_section == "QR Code Scanner":
         render_qr_scanner(navigate_to)

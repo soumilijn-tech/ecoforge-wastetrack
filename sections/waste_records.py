@@ -1,4 +1,4 @@
-"""Section 4: Waste Records (Search, Filter, Record Details & Authorised Corrections)."""
+"""Section 4: Waste Records (Search, Filter, Sorting, Photo Evidence & Authorised Edit History)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,26 @@ from typing import Callable
 
 import streamlit as st
 
-from config import STORAGE_DESTINATIONS, WASTE_CATEGORIES, is_supervisor_pin_configured
+from config import (
+    COLLECTION_STATUSES,
+    DEPARTMENTS,
+    RECOVERY_STREAMS,
+    STORAGE_DESTINATIONS,
+    WASTE_CATEGORIES,
+    is_supervisor_pin_configured,
+    normalize_department,
+    render_category_badge_html,
+)
 from db import (
     apply_authorised_correction,
     fetch_waste_records,
+    get_all_correction_history,
     get_correction_history,
     get_record_by_id,
     list_collection_points,
+    load_photo_bytes,
+    save_photo_evidence,
+    update_record_photo,
 )
 
 
@@ -21,12 +34,14 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
     """Render Section 4: Waste Records."""
     st.subheader("4. Waste Records")
     st.caption(
-        "Browse all stored SQLite waste records. Sample demonstration entries are explicitly "
-        "marked as SAMPLE_DEMO so they are never mistaken for real factory measurements."
+        "Search, filter, and sort SQLite waste records, inspect attached photo evidence, "
+        "and apply supervisor-authorised corrections with full edit history."
     )
 
     points = list_collection_points()
-    departments = sorted({p["department"] for p in points})
+    departments = list(
+        dict.fromkeys([*DEPARTMENTS, *(normalize_department(p["department"]) for p in points)])
+    )
     cities = sorted({p["city"] for p in points})
 
     with st.container(border=True):
@@ -43,15 +58,26 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
         with f4:
             cat_filter = st.selectbox("Waste Category", ["All", *WASTE_CATEGORIES])
 
-        d1, d2, d3 = st.columns(3)
+        d1, d2, d3, d4 = st.columns(4)
         with d1:
+            stream_filter = st.selectbox("Recovery Stream", ["All", *RECOVERY_STREAMS])
+        with d2:
+            status_filter = st.selectbox("Collection Status", ["All", *COLLECTION_STATUSES])
+        with d3:
             source_filter = st.selectbox(
                 "Record Source",
                 ["All", "SAMPLE_DEMO", "LIVE_ENTRY", "OFFLINE_SYNCED"],
             )
-        with d2:
+        with d4:
+            sort_by = st.selectbox(
+                "Sort Records By",
+                ["Newest First", "Oldest First", "Highest Weight (kg)", "Lowest Weight (kg)"],
+            )
+
+        dt1, dt2 = st.columns([1, 2])
+        with dt1:
             use_date_filter = st.checkbox("Filter by Collection Date Range", value=False)
-        with d3:
+        with dt2:
             start_date_str = None
             end_date_str = None
             date_range_invalid = False
@@ -77,16 +103,25 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
         department=dept_filter,
         category=cat_filter,
         source=source_filter,
+        recovery_stream=stream_filter,
+        collection_status=status_filter,
         start_date=start_date_str,
         end_date=end_date_str,
+        sort_by=sort_by,
     )
 
-    m1, m2, m3 = st.columns(3)
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Matching Records", len(df))
     total_filtered_kg = round(float(df["measured_weight_kg"].sum()), 2) if not df.empty else 0.0
-    m2.metric("Matching Total Weight (kg)", f"{total_filtered_kg:,.2f} kg")
+    m2.metric("Matching Weight", f"{total_filtered_kg:,.2f} kg")
     corrected_count = int(df["is_corrected"].sum()) if not df.empty else 0
-    m3.metric("Authorised Corrections", corrected_count)
+    m3.metric("Edited Records", corrected_count)
+    photo_count = (
+        int(df["photo_path"].fillna("").str.strip().ne("").sum())
+        if not df.empty and "photo_path" in df.columns
+        else 0
+    )
+    m4.metric("With Photo Evidence", photo_count)
 
     if df.empty:
         st.info("No records match the current filters.")
@@ -99,12 +134,13 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
             "record_code",
             "collected_at",
             "city",
-            "mill_name",
             "qr_id",
             "department",
             "waste_category",
+            "recovery_stream",
             "measured_weight_kg",
-            "storage_destination",
+            "collection_status",
+            "photo_path",
             "record_source",
             "is_corrected",
         ]
@@ -113,17 +149,19 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
             "record_code": "Record ID",
             "collected_at": "Collected At",
             "city": "City",
-            "mill_name": "Mill Unit",
             "qr_id": "QR ID",
             "department": "Department",
             "waste_category": "Waste Category",
+            "recovery_stream": "Recovery Stream",
             "measured_weight_kg": "Weight (kg)",
-            "storage_destination": "Storage Destination",
+            "collection_status": "Status",
+            "photo_path": "Photo",
             "record_source": "Source",
-            "is_corrected": "Corrected",
+            "is_corrected": "Edited",
         }
     )
-    display_df["Corrected"] = display_df["Corrected"].map({1: "Yes", 0: "No"})
+    display_df["Photo"] = display_df["Photo"].fillna("").str.strip().ne("").map({True: "Yes", False: "No"})
+    display_df["Edited"] = display_df["Edited"].map({1: "Yes", 0: "No"})
 
     st.dataframe(display_df, use_container_width=True, hide_index=True)
 
@@ -146,15 +184,18 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
     if rec:
         with detail_col:
             st.markdown("#### Individual Record Details")
+            cat_badge = render_category_badge_html(rec["waste_category"])
             st.markdown(
                 f"""
                 <div class="ecoforge-card">
                     <div class="ecoforge-badge">{rec['record_code']} &bull; {rec['record_source']}</div>
-                    <p style="margin:0.45rem 0 0.15rem 0;"><strong>Mill Unit:</strong> {rec['mill_name']} ({rec['city']})</p>
+                    <div style="margin:0.45rem 0;">{cat_badge}</div>
+                    <p style="margin:0.25rem 0 0.15rem 0;"><strong>Mill Unit:</strong> {rec['mill_name']} ({rec['city']})</p>
                     <p style="margin:0.15rem 0;"><strong>Collection Point:</strong> {rec['qr_id']} &mdash; {rec['collection_point_name']}</p>
                     <p style="margin:0.15rem 0;"><strong>Department / Stage:</strong> {rec['department']} &rarr; {rec['production_stage']}</p>
-                    <p style="margin:0.15rem 0;"><strong>Waste Category:</strong> {rec['waste_category']}</p>
                     <p style="margin:0.15rem 0;"><strong>Measured Weight:</strong> {float(rec['measured_weight_kg']):.2f} kg</p>
+                    <p style="margin:0.15rem 0;"><strong>Recovery Stream:</strong> {rec.get('recovery_stream') or 'N/A'}</p>
+                    <p style="margin:0.15rem 0;"><strong>Collection Status:</strong> {rec.get('collection_status') or 'Collected'}</p>
                     <p style="margin:0.15rem 0;"><strong>Collected At:</strong> {rec['collected_at']} ({rec['shift']})</p>
                     <p style="margin:0.15rem 0;"><strong>Storage Destination:</strong> {rec['storage_destination']}</p>
                     <p style="margin:0.15rem 0;"><strong>Operator:</strong> {rec['operator_name']}</p>
@@ -167,15 +208,59 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
                 unsafe_allow_html=True,
             )
 
+            st.write("")
+            st.markdown("**Photo Evidence Attachment**")
+            photo_bytes = load_photo_bytes(rec.get("photo_path", ""))
+            if photo_bytes:
+                st.image(
+                    photo_bytes,
+                    caption=f"Attached Photo ({rec['record_code']})",
+                    width=280,
+                )
+            else:
+                st.caption("No photo evidence attached to this record yet.")
+
+            with st.expander("Attach or Replace Photo Evidence"):
+                new_photo = st.file_uploader(
+                    "Upload Photo (PNG/JPG/JPEG)",
+                    type=["png", "jpg", "jpeg"],
+                    key=f"attach_photo_{rec['id']}",
+                )
+                if new_photo is not None and st.button(
+                    "Save Photo to Record", key=f"save_photo_btn_{rec['id']}"
+                ):
+                    ok_p, p_res = save_photo_evidence(new_photo.getvalue(), new_photo.name)
+                    if ok_p:
+                        ok_upd, msg_upd = update_record_photo(rec["id"], p_res)
+                        if ok_upd:
+                            st.success(msg_upd)
+                            st.rerun()
+                        else:
+                            st.error(msg_upd)
+                    else:
+                        st.error(p_res)
+
             history = get_correction_history(rec["id"])
             if history:
-                st.markdown("**Audit Correction Trail:**")
+                st.markdown("**Record Edit History:**")
                 for h in history:
+                    stream_note = (
+                        f", Stream `{h['old_recovery_stream']}` → `{h['new_recovery_stream']}`"
+                        if h.get("old_recovery_stream") != h.get("new_recovery_stream")
+                        and h.get("new_recovery_stream")
+                        else ""
+                    )
+                    status_note = (
+                        f", Status `{h['old_collection_status']}` → `{h['new_collection_status']}`"
+                        if h.get("old_collection_status") != h.get("new_collection_status")
+                        and h.get("new_collection_status")
+                        else ""
+                    )
                     st.caption(
                         f"[{h['corrected_at']}] **{h['supervisor_name']}**: "
                         f"Category `{h['old_category']}` → `{h['new_category']}`, "
-                        f"Weight `{h['old_weight_kg']} kg` → `{h['new_weight_kg']} kg` | "
-                        f"Reason: {h['reason']}"
+                        f"Weight `{h['old_weight_kg']} kg` → `{h['new_weight_kg']} kg`"
+                        f"{stream_note}{status_note} | Reason: {h['reason']}"
                     )
 
         with edit_col:
@@ -192,10 +277,26 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
                     "Streamlit Community Cloud Secrets, `.streamlit/secrets.toml`, or environment variables."
                 )
             with st.form(f"correction_form_{rec['id']}"):
+                cat_idx = (
+                    WASTE_CATEGORIES.index(rec["waste_category"])
+                    if rec["waste_category"] in WASTE_CATEGORIES
+                    else 0
+                )
                 new_category = st.selectbox(
                     "Corrected Waste Category",
                     options=WASTE_CATEGORIES,
-                    index=WASTE_CATEGORIES.index(rec["waste_category"]),
+                    index=cat_idx,
+                )
+                curr_stream = rec.get("recovery_stream") or RECOVERY_STREAMS[0]
+                stream_idx = (
+                    RECOVERY_STREAMS.index(curr_stream)
+                    if curr_stream in RECOVERY_STREAMS
+                    else 0
+                )
+                new_stream = st.selectbox(
+                    "Corrected Recovery Stream",
+                    options=RECOVERY_STREAMS,
+                    index=stream_idx,
                 )
                 new_weight = st.number_input(
                     "Corrected Measured Weight (kg)",
@@ -204,6 +305,17 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
                     value=float(rec["measured_weight_kg"]),
                     step=0.5,
                     format="%.2f",
+                )
+                curr_status = rec.get("collection_status") or COLLECTION_STATUSES[0]
+                status_idx = (
+                    COLLECTION_STATUSES.index(curr_status)
+                    if curr_status in COLLECTION_STATUSES
+                    else 0
+                )
+                new_status = st.selectbox(
+                    "Corrected Collection Status",
+                    options=COLLECTION_STATUSES,
+                    index=status_idx,
                 )
                 dest_idx = (
                     STORAGE_DESTINATIONS.index(rec["storage_destination"])
@@ -243,9 +355,18 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
                     supervisor_name=supervisor_name,
                     reason=reason,
                     pin=pin,
+                    new_recovery_stream=new_stream,
+                    new_collection_status=new_status,
                 )
                 if ok:
                     st.success(msg)
                     st.rerun()
                 else:
                     st.error(msg)
+
+    with st.expander("Full Edit History Log (All Authorised Corrections)"):
+        all_hist = get_all_correction_history(limit=50)
+        if not all_hist:
+            st.caption("No record edits have been logged yet.")
+        else:
+            st.dataframe(all_hist, use_container_width=True, hide_index=True)
