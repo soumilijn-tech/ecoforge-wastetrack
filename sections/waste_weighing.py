@@ -12,6 +12,8 @@ from config import (
     MAX_SINGLE_WEIGHT_KG,
     SEGREGATION_ZONES,
     WASTE_CATEGORIES,
+    WEIGHT_UNITS,
+    convert_weight_to_kg,
     get_category_meta,
     normalize_waste_category,
     render_category_badge_html,
@@ -106,6 +108,23 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
     )
 
     st.write("")
+    default_unit = str(previous_weight_data.get("entered_unit") or "kg")
+    unit_idx = WEIGHT_UNITS.index(default_unit) if default_unit in WEIGHT_UNITS else 0
+    weight_unit = st.radio(
+        "Weighing Scale Unit",
+        options=WEIGHT_UNITS,
+        index=unit_idx,
+        horizontal=True,
+        key="weighing_unit_select",
+        help="Read weight directly in kilograms (kg) or smaller gram-scale samples (g), stored consistently in kg.",
+    )
+    unit_max = float(MAX_SINGLE_WEIGHT_KG * 1000.0) if weight_unit == "g" else float(MAX_SINGLE_WEIGHT_KG)
+    unit_step = 50.0 if weight_unit == "g" else 0.5
+    unit_fmt = "%.0f" if weight_unit == "g" else "%.2f"
+    unit_default_val = (
+        round(default_weight * 1000.0, 0) if weight_unit == "g" else default_weight
+    )
+
     with st.form("waste_weighing_form"):
         c1, c2 = st.columns(2, gap="medium")
         with c1:
@@ -113,7 +132,7 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
                 "Waste Category",
                 options=WASTE_CATEGORIES,
                 index=WASTE_CATEGORIES.index(default_category),
-                help="Select one of the five colour-coded jute mill waste streams.",
+                help="Select one of the colour-coded jute mill waste streams.",
             )
             cat_meta = get_category_meta(waste_category)
             st.caption(
@@ -121,14 +140,16 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
             )
         with c2:
             measured_weight = st.number_input(
-                "Actual Measured Weight from Scale (kg)",
+                f"Actual Measured Weight from Scale ({weight_unit})",
                 min_value=0.0,
-                max_value=float(MAX_SINGLE_WEIGHT_KG),
-                value=default_weight,
-                step=0.5,
-                format="%.2f",
-                help="Must be greater than 0.00 kg and verified on a physical weighing scale.",
+                max_value=unit_max,
+                value=float(unit_default_val),
+                step=unit_step,
+                format=unit_fmt,
+                help=f"Must be greater than 0 {weight_unit} (up to {MAX_SINGLE_WEIGHT_KG:.0f} kg) and verified on a physical weighing scale.",
             )
+            if weight_unit == "g":
+                st.caption(f"Stored SQLite equivalent: **{convert_weight_to_kg(measured_weight, 'g'):.3f} kg**")
 
         scale_verified = st.checkbox(
             "I confirm this weight was read directly from a physical weighing scale (not estimated from the QR code).",
@@ -142,23 +163,26 @@ def render_waste_weighing(navigate_to: Callable[[str], None]) -> None:
         )
 
     if submitted:
-        if measured_weight <= 0:
-            st.error("Measured weight must be greater than 0.00 kg.")
+        weight_kg = convert_weight_to_kg(measured_weight, weight_unit)
+        if measured_weight <= 0 or weight_kg <= 0:
+            st.error("Measured weight must be greater than 0.00 kg (minimum 1 g).")
             return
         if not scale_verified:
             st.error("Please confirm that the weight was read directly from a physical weighing scale.")
             return
 
-        if measured_weight > HIGH_WEIGHT_WARNING_KG:
+        if weight_kg > HIGH_WEIGHT_WARNING_KG:
             st.warning(
-                f"High single-entry weight ({measured_weight:.2f} kg) recorded. "
+                f"High single-entry weight ({weight_kg:.2f} kg) recorded. "
                 "Please double-check tare weight in Step 3 before saving."
             )
 
         st.session_state["weighed_payload"] = {
             "qr_id": scanned["qr_id"],
             "waste_category": waste_category,
-            "measured_weight_kg": round(float(measured_weight), 2),
+            "measured_weight_kg": weight_kg,
+            "entered_weight": round(float(measured_weight), 3),
+            "entered_unit": weight_unit,
             "scale_verified": True,
             "verified_at": datetime.now().isoformat(timespec="seconds"),
         }

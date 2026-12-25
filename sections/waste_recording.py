@@ -17,6 +17,8 @@ from config import (
     SHIFTS,
     STORAGE_DESTINATIONS,
     WASTE_CATEGORIES,
+    WEIGHT_UNITS,
+    convert_weight_to_kg,
     get_category_meta,
     normalize_department,
     normalize_waste_category,
@@ -53,6 +55,43 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
         st.success(
             "**ONLINE MODE:** Validated submissions are written directly to SQLite storage (`waste_records`)."
         )
+
+    receipt = st.session_state.get("last_submission_receipt")
+    if receipt:
+        with st.container(border=True):
+            if receipt["mode"] == "ONLINE_SAVED":
+                st.success(
+                    f"Saved to SQLite! Record ID: **{receipt['record_code']}** | "
+                    f"{receipt['qr_id']} | {receipt['category']} | **{receipt['weight']:.2f} kg**"
+                )
+            else:
+                st.info(
+                    f"Queued in Simulated Offline Queue (`tx={receipt['tx_id'][:8]}...`) | "
+                    f"{receipt['qr_id']} | {receipt['category']} | **{receipt['weight']:.2f} kg**"
+                )
+            nav1, nav2, nav3 = st.columns([1.3, 1.3, 0.8])
+            with nav1:
+                if st.button(
+                    "View in Step 4: Waste Records →",
+                    use_container_width=True,
+                    key="step3_receipt_step4",
+                ):
+                    navigate_to("Waste Records")
+            with nav2:
+                if st.button(
+                    "Open Step 5: Supervisor Dashboard →",
+                    use_container_width=True,
+                    key="step3_receipt_step5",
+                ):
+                    navigate_to("Supervisor Dashboard")
+            with nav3:
+                if st.button(
+                    "Dismiss",
+                    use_container_width=True,
+                    key="step3_receipt_dismiss",
+                ):
+                    st.session_state.pop("last_submission_receipt", None)
+                    st.rerun()
 
     points = list_collection_points()
     scanned = st.session_state.get("scanned_point")
@@ -126,6 +165,35 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
     active_dept = normalize_department(active_point["department"])
     stage_options = sorted({p["production_stage"] for p in points})
 
+    carried_unit = (
+        str(weighed.get("entered_unit") or "kg")
+        if weighed and weighed.get("qr_id") == active_point["qr_id"]
+        else "kg"
+    )
+    if st.session_state.get("_last_weighed_verified_at") != (
+        weighed.get("verified_at") if weighed else None
+    ):
+        st.session_state["recording_weight_unit"] = (
+            carried_unit if carried_unit in WEIGHT_UNITS else "kg"
+        )
+        st.session_state["_last_weighed_verified_at"] = (
+            weighed.get("verified_at") if weighed else None
+        )
+
+    rec_unit = st.radio(
+        "Recording Weight Unit",
+        options=WEIGHT_UNITS,
+        horizontal=True,
+        key="recording_weight_unit",
+        help="Enter weight in kilograms (kg) or grams (g); SQLite normalizes and stores all totals in kg.",
+    )
+    rec_max = float(MAX_SINGLE_WEIGHT_KG * 1000.0) if rec_unit == "g" else float(MAX_SINGLE_WEIGHT_KG)
+    rec_step = 50.0 if rec_unit == "g" else 0.5
+    rec_fmt = "%.0f" if rec_unit == "g" else "%.2f"
+    rec_default_val = (
+        round(default_weight * 1000.0, 0) if rec_unit == "g" else default_weight
+    )
+
     with st.form("waste_recording_form"):
         c1, c2 = st.columns(2, gap="medium")
         with c1:
@@ -162,13 +230,17 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
 
         with c2:
             measured_weight = st.number_input(
-                "Actual Measured Weight (kg)",
+                f"Actual Measured Weight ({rec_unit})",
                 min_value=0.0,
-                max_value=float(MAX_SINGLE_WEIGHT_KG),
-                value=default_weight,
-                step=0.5,
-                format="%.2f",
+                max_value=rec_max,
+                value=float(rec_default_val),
+                step=rec_step,
+                format=rec_fmt,
             )
+            if rec_unit == "g":
+                st.caption(
+                    f"Converted SQLite weight: **{convert_weight_to_kg(measured_weight, 'g'):.3f} kg**"
+                )
             collection_status = st.selectbox(
                 "Collection Status",
                 options=COLLECTION_STATUSES,
@@ -229,8 +301,9 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
             }
 
     if submitted:
-        if measured_weight <= 0:
-            st.error("Actual measured weight must be greater than 0.00 kg.")
+        weight_kg = convert_weight_to_kg(measured_weight, rec_unit)
+        if measured_weight <= 0 or weight_kg <= 0:
+            st.error("Actual measured weight must be greater than 0.00 kg (minimum 1 g).")
         elif not operator_name.strip():
             st.error("Operator / Recorder name is required.")
         else:
@@ -264,7 +337,7 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                 "production_stage": production_stage,
                 "waste_category": waste_category,
                 "recovery_stream": recovery_stream,
-                "measured_weight_kg": round(float(measured_weight), 2),
+                "measured_weight_kg": weight_kg,
                 "collected_at": collected_at,
                 "storage_destination": storage_destination,
                 "collection_status": collection_status,
@@ -312,26 +385,6 @@ def render_waste_recording(navigate_to: Callable[[str], None]) -> None:
                     )
                 else:
                     st.error(status)
-
-    receipt = st.session_state.get("last_submission_receipt")
-    if receipt:
-        if receipt["mode"] == "ONLINE_SAVED":
-            st.success(
-                f"Saved to SQLite! Record ID: **{receipt['record_code']}** | "
-                f"{receipt['qr_id']} | {receipt['category']} | **{receipt['weight']:.2f} kg**"
-            )
-        else:
-            st.info(
-                f"Queued in Simulated Offline Queue (`tx={receipt['tx_id'][:8]}...`) | "
-                f"{receipt['qr_id']} | {receipt['category']} | **{receipt['weight']:.2f} kg**"
-            )
-        nav1, nav2 = st.columns(2)
-        with nav1:
-            if st.button("View in Step 4: Waste Records →", use_container_width=True):
-                navigate_to("Waste Records")
-        with nav2:
-            if st.button("Open Step 5: Supervisor Dashboard →", use_container_width=True):
-                navigate_to("Supervisor Dashboard")
 
     st.divider()
     st.markdown("#### Unexpected Situation: Simulated Pending-Record Queue & Sync")

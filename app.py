@@ -14,6 +14,7 @@ from config import (
 from db import get_dashboard_summary, list_pending_sync
 from sections.qr_scanner import render_qr_scanner
 from sections.supervisor_dashboard import render_supervisor_dashboard
+from sections.usability_feedback import render_usability_feedback
 from sections.waste_recording import render_waste_recording
 from sections.waste_records import render_waste_records
 from sections.waste_weighing import render_waste_weighing
@@ -88,6 +89,18 @@ _CUSTOM_CSS = """
     }
     [data-testid="stMetricValue"] {
         font-size: 1.45rem;
+    }
+    [data-testid="stBaseButton-secondary"],
+    [data-testid="stBaseButton-primary"] {
+        white-space: normal !important;
+        line-height: 1.2 !important;
+        padding: 0.42rem 0.5rem !important;
+    }
+    [data-testid="stBaseButton-secondary"] p,
+    [data-testid="stBaseButton-primary"] p {
+        font-size: 0.86rem !important;
+        white-space: normal !important;
+        line-height: 1.2 !important;
     }
     .ecoforge-demo-strip {
         background-color: #FFFFFF;
@@ -279,7 +292,10 @@ def _render_compact_home_overview(active_section: str) -> None:
     )
     m4.metric("Latest Entry", latest_value, delta=latest_delta, delta_color="off")
 
-    nav_cols = st.columns(len(WORKFLOW_SECTIONS))
+    if len(WORKFLOW_SECTIONS) == 6:
+        nav_cols = st.columns([1.0, 0.92, 0.95, 0.88, 1.28, 1.20])
+    else:
+        nav_cols = st.columns(len(WORKFLOW_SECTIONS))
     for idx, section_name in enumerate(WORKFLOW_SECTIONS):
         is_current = section_name == active_section
         btn_type = "primary" if is_current else "secondary"
@@ -300,6 +316,7 @@ _DEMO_TALKING_POINTS = {
     "Waste Recording": "Step 3 — Submit directly to SQLite, or toggle Simulate Offline Mode in the sidebar to demonstrate the pending queue and duplicate prevention.",
     "Waste Records": "Step 4 — Verify persistent SQLite storage, filter clearly labelled SAMPLE_DEMO vs LIVE_ENTRY rows, and show audit-logged corrections.",
     "Supervisor Dashboard": "Step 5 — Review total recorded kg, department & category Plotly charts, recent entries, and downloadable CSV reports.",
+    "Usability Feedback": "Step 6 — Record real participant testing observations across all 5 workflows, gather feedback, compute SUS scores automatically, and export CSV/PDF reports.",
 }
 
 
@@ -315,7 +332,8 @@ def _render_guided_demo_bar(active_section: str) -> None:
         "Waste Weighing": has_weight,
         "Waste Recording": has_receipt,
         "Waste Records": has_receipt,
-        "Supervisor Dashboard": active_section == "Supervisor Dashboard" and has_receipt,
+        "Supervisor Dashboard": active_section in ("Supervisor Dashboard", "Usability Feedback") and has_receipt,
+        "Usability Feedback": bool(st.session_state.get("last_usability_receipt")),
     }
     labels = [
         ("1. QR Scan", "QR Code Scanner"),
@@ -323,6 +341,7 @@ def _render_guided_demo_bar(active_section: str) -> None:
         ("3. Waste Recording", "Waste Recording"),
         ("4. Database Storage", "Waste Records"),
         ("5. Supervisor Dashboard", "Supervisor Dashboard"),
+        ("6. Usability Feedback", "Usability Feedback"),
     ]
 
     pills_html = []
@@ -381,6 +400,8 @@ def main() -> None:
         render_waste_records(navigate_to)
     elif active_section == "Supervisor Dashboard":
         render_supervisor_dashboard(navigate_to)
+    elif active_section == "Usability Feedback":
+        render_usability_feedback(navigate_to)
 
 
 if __name__ == "__main__":

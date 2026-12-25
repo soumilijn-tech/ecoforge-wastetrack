@@ -18,8 +18,15 @@ from config import (
     COLLECTION_STATUSES,
     DEPARTMENTS,
     DESTINATION_ALIASES,
+    FINDING_SEVERITIES,
     MAX_SINGLE_WEIGHT_KG,
     RECOVERY_STREAMS,
+    SUS_STATEMENTS,
+    TASK_COMPLETION_OPTIONS,
+    TASK_DIFFICULTY_OPTIONS,
+    USABILITY_TASKS,
+    V2_PRIORITIES,
+    V2_STATUSES,
     WASTE_CATEGORIES,
     get_category_meta,
     get_db_path,
@@ -141,6 +148,54 @@ def init_db(db_path: Path | str | None = None) -> None:
                 new_collection_status TEXT NOT NULL DEFAULT '',
                 corrected_at TEXT NOT NULL,
                 FOREIGN KEY (record_id) REFERENCES waste_records(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS usability_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feedback_code TEXT UNIQUE NOT NULL,
+                participant_id TEXT NOT NULL,
+                participant_name TEXT NOT NULL DEFAULT '',
+                testing_date TEXT NOT NULL,
+                device_type TEXT NOT NULL DEFAULT 'Desktop',
+                tasks_json TEXT NOT NULL,
+                tasks_completed_count INTEGER NOT NULL DEFAULT 0,
+                overall_experience INTEGER NOT NULL CHECK(overall_experience BETWEEN 1 AND 5),
+                ease_of_navigation INTEGER NOT NULL CHECK(ease_of_navigation BETWEEN 1 AND 5),
+                design_readability INTEGER NOT NULL CHECK(design_readability BETWEEN 1 AND 5),
+                mobile_usability INTEGER NOT NULL CHECK(mobile_usability BETWEEN 1 AND 5),
+                problems_encountered TEXT NOT NULL DEFAULT '',
+                improvement_suggestions TEXT NOT NULL DEFAULT '',
+                sus_answers_json TEXT NOT NULL,
+                sus_score REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_usability_feedback_created_at
+                ON usability_feedback(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS usability_findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                finding_code TEXT UNIQUE NOT NULL,
+                workflow_section TEXT NOT NULL,
+                severity TEXT NOT NULL CHECK(severity IN ('Critical', 'Major', 'Minor')),
+                affected_count INTEGER NOT NULL CHECK(affected_count >= 1),
+                linked_participants TEXT NOT NULL DEFAULT '',
+                issue_description TEXT NOT NULL,
+                recommendation TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS v2_improvement_plan (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                plan_code TEXT UNIQUE NOT NULL,
+                finding_code TEXT NOT NULL DEFAULT '',
+                priority TEXT NOT NULL CHECK(priority IN ('P1 - High', 'P2 - Medium', 'P3 - Low')),
+                target_section TEXT NOT NULL,
+                improvement_action TEXT NOT NULL,
+                verification_metric TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Planned' CHECK(status IN ('Planned', 'In Progress', 'Verified')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             """
         )
@@ -404,7 +459,7 @@ def insert_waste_record(
         normalized_cat = normalize_waste_category(str(record_data["waste_category"]))
         normalized_dept = normalize_department(str(record_data["department"]))
         normalized_dest = normalize_storage_destination(str(record_data["storage_destination"]))
-        rounded_weight = round(float(record_data["measured_weight_kg"]), 2)
+        rounded_weight = round(float(record_data["measured_weight_kg"]), 3)
         collected_at = str(record_data["collected_at"]).strip()
         qr_id = str(record_data["qr_id"]).strip()
         record_source = str(record_data.get("record_source") or "LIVE_ENTRY")
@@ -1390,3 +1445,530 @@ def get_dashboard_summary(
         "daily_trend": daily_trend,
         "recent_records": df.head(10),
     }
+
+
+def compute_sus_score(sus_answers: list[int] | tuple[int, ...]) -> float:
+    """Calculate the standard Brooke (1996) System Usability Scale score (0-100)."""
+    if len(sus_answers) != len(SUS_STATEMENTS):
+        raise ValueError(f"Expected {len(SUS_STATEMENTS)} SUS answers, received {len(sus_answers)}.")
+    total_contribution = 0
+    for idx, raw_val in enumerate(sus_answers):
+        if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 1 or raw_val > 5:
+            raise ValueError(f"SUS item {idx + 1} score must be an integer between 1 and 5.")
+        if (idx + 1) % 2 == 1:
+            total_contribution += raw_val - 1
+        else:
+            total_contribution += 5 - raw_val
+    return round(float(total_contribution) * 2.5, 1)
+
+
+def interpret_sus_band(score: float) -> str:
+    """Return an adjective interpretation band for a calculated SUS score."""
+    if score >= 80.3:
+        return "Excellent (Grade A)"
+    if score >= 68.0:
+        return "Good (Above Average)"
+    if score >= 51.0:
+        return "Needs Improvement"
+    return "Poor"
+
+
+def insert_usability_feedback(
+    payload: dict[str, Any], db_path: Path | str | None = None
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Validate and save one real participant usability feedback evaluation into SQLite."""
+    init_db(db_path)
+
+    participant_id = str(payload.get("participant_id", "")).strip()
+    if not participant_id:
+        return False, "Participant ID is required (e.g., P1, P2, P3).", None
+
+    participant_name = str(payload.get("participant_name", "")).strip()
+    testing_date = str(payload.get("testing_date", "")).strip()
+    if not testing_date:
+        return False, "Date of testing is required.", None
+
+    device_type = str(payload.get("device_type", "Desktop")).strip() or "Desktop"
+    raw_tasks = payload.get("tasks") or []
+    normalized_tasks: list[dict[str, Any]] = []
+    task_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_tasks, dict):
+        task_map = {str(k): v for k, v in raw_tasks.items() if isinstance(v, dict)}
+    elif isinstance(raw_tasks, list):
+        for item in raw_tasks:
+            if isinstance(item, dict) and item.get("key"):
+                task_map[str(item["key"])] = item
+
+    completed_count = 0
+    for t_meta in USABILITY_TASKS:
+        t_key = t_meta["key"]
+        entry = task_map.get(t_key, {})
+        raw_comp = entry.get("completion")
+        if raw_comp is None or not str(raw_comp).strip():
+            return False, f"Please select completion status for '{t_meta['label']}'.", None
+        completion = str(raw_comp).strip()
+        if completion not in TASK_COMPLETION_OPTIONS:
+            return False, f"Invalid completion status for '{t_meta['label']}'.", None
+        raw_diff = entry.get("difficulty")
+        if raw_diff is None or not str(raw_diff).strip():
+            return False, f"Please select difficulty rating for '{t_meta['label']}'.", None
+        difficulty = str(raw_diff).strip()
+        if difficulty not in TASK_DIFFICULTY_OPTIONS:
+            return False, f"Invalid difficulty rating for '{t_meta['label']}'.", None
+        raw_time = entry.get("time_seconds")
+        if raw_time is None or raw_time == "":
+            return False, f"Please enter time taken (seconds) for '{t_meta['label']}'.", None
+        try:
+            time_sec = int(raw_time)
+        except (TypeError, ValueError):
+            return False, f"Time taken for '{t_meta['label']}' must be a non-negative integer.", None
+        if time_sec < 0:
+            return False, f"Time taken for '{t_meta['label']}' cannot be negative.", None
+        comments = str(entry.get("comments", "")).strip()
+        if completion in ("Completed", "Completed With Hint"):
+            completed_count += 1
+        normalized_tasks.append(
+            {
+                "key": t_key,
+                "label": t_meta["label"],
+                "completion": completion,
+                "difficulty": difficulty,
+                "time_seconds": time_sec,
+                "comments": comments,
+            }
+        )
+
+    rating_fields = [
+        ("overall_experience", "Overall Experience"),
+        ("ease_of_navigation", "Ease of Navigation"),
+        ("design_readability", "Design and Readability"),
+        ("mobile_usability", "Mobile Usability"),
+    ]
+    validated_ratings: dict[str, int] = {}
+    for field_key, label in rating_fields:
+        val = payload.get(field_key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 5:
+            return False, f"Please select a 1–5 rating for {label}.", None
+        validated_ratings[field_key] = val
+
+    raw_sus = payload.get("sus_answers") or []
+    if len(raw_sus) != len(SUS_STATEMENTS) or any(v is None for v in raw_sus):
+        return False, "Please answer all 10 System Usability Scale (SUS) questions (1–5).", None
+    try:
+        sus_answers = [int(v) for v in raw_sus]
+        sus_score = compute_sus_score(sus_answers)
+    except (TypeError, ValueError) as exc:
+        return False, str(exc), None
+
+    problems = str(payload.get("problems_encountered", "")).strip()
+    suggestions = str(payload.get("improvement_suggestions", "")).strip()
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT feedback_code, participant_id FROM usability_feedback WHERE LOWER(participant_id) = LOWER(?)",
+            (participant_id,),
+        ).fetchone()
+        if existing:
+            return (
+                False,
+                f"Participant ID '{existing['participant_id']}' already exists ({existing['feedback_code']}). "
+                "Enter a distinct Participant ID (e.g., P2, P3).",
+                None,
+            )
+
+        max_id_row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM usability_feedback"
+        ).fetchone()
+        next_num = int(max_id_row["max_id"]) + 1
+        feedback_code = f"UF-{next_num:04d}-{uuid.uuid4().hex[:4].upper()}"
+
+        cur = conn.execute(
+            """
+            INSERT INTO usability_feedback (
+                feedback_code, participant_id, participant_name, testing_date,
+                device_type, tasks_json, tasks_completed_count,
+                overall_experience, ease_of_navigation, design_readability,
+                mobile_usability, problems_encountered, improvement_suggestions,
+                sus_answers_json, sus_score, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                feedback_code,
+                participant_id,
+                participant_name,
+                testing_date,
+                device_type,
+                json.dumps(normalized_tasks),
+                completed_count,
+                validated_ratings["overall_experience"],
+                validated_ratings["ease_of_navigation"],
+                validated_ratings["design_readability"],
+                validated_ratings["mobile_usability"],
+                problems,
+                suggestions,
+                json.dumps(sus_answers),
+                sus_score,
+                now_iso,
+            ),
+        )
+        new_id = int(cur.lastrowid)
+        created = conn.execute(
+            "SELECT * FROM usability_feedback WHERE id = ?", (new_id,)
+        ).fetchone()
+        return True, "SAVED", dict(created) if created else None
+
+
+def fetch_usability_feedback(db_path: Path | str | None = None) -> pd.DataFrame:
+    """Return all real participant usability feedback records ordered newest first."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        df = pd.read_sql_query(
+            "SELECT * FROM usability_feedback ORDER BY id DESC",
+            conn,
+        )
+    return df
+
+
+def get_usability_summary(db_path: Path | str | None = None) -> dict[str, Any]:
+    """Compute real aggregate SUS, rating, and task-completion metrics from SQLite."""
+    df = fetch_usability_feedback(db_path)
+    task_cols = [
+        "task_label",
+        "completed",
+        "completed_with_hint",
+        "not_completed",
+        "completion_rate_pct",
+        "avg_time_seconds",
+        "most_common_difficulty",
+    ]
+    if df.empty:
+        empty_tasks = pd.DataFrame(
+            [
+                {
+                    "task_label": t["label"],
+                    "completed": 0,
+                    "completed_with_hint": 0,
+                    "not_completed": 0,
+                    "completion_rate_pct": 0.0,
+                    "avg_time_seconds": 0.0,
+                    "most_common_difficulty": "N/A",
+                }
+                for t in USABILITY_TASKS
+            ],
+            columns=task_cols,
+        )
+        return {
+            "total_participants": 0,
+            "average_sus_score": 0.0,
+            "min_sus_score": 0.0,
+            "max_sus_score": 0.0,
+            "sus_band": "No Data",
+            "avg_overall_experience": 0.0,
+            "avg_ease_of_navigation": 0.0,
+            "avg_design_readability": 0.0,
+            "avg_mobile_usability": 0.0,
+            "overall_task_completion_pct": 0.0,
+            "task_summary_df": empty_tasks,
+            "common_problem_tasks": [],
+            "issues_and_suggestions": [],
+            "records_df": df,
+        }
+
+    total_p = int(len(df))
+    avg_sus = round(float(df["sus_score"].mean()), 1)
+    min_sus = round(float(df["sus_score"].min()), 1)
+    max_sus = round(float(df["sus_score"].max()), 1)
+
+    task_stats: dict[str, dict[str, Any]] = {
+        t["key"]: {
+            "task_label": t["label"],
+            "completed": 0,
+            "completed_with_hint": 0,
+            "not_completed": 0,
+            "times": [],
+            "difficulties": [],
+        }
+        for t in USABILITY_TASKS
+    }
+    issues_and_suggestions: list[dict[str, str]] = []
+
+    for _, row in df.iterrows():
+        try:
+            t_list = json.loads(str(row["tasks_json"]))
+        except json.JSONDecodeError:
+            t_list = []
+        for item in t_list:
+            k = str(item.get("key", ""))
+            if k not in task_stats:
+                continue
+            status = str(item.get("completion", ""))
+            if status == "Completed":
+                task_stats[k]["completed"] += 1
+            elif status == "Completed With Hint":
+                task_stats[k]["completed_with_hint"] += 1
+            else:
+                task_stats[k]["not_completed"] += 1
+            task_stats[k]["times"].append(int(item.get("time_seconds", 0)))
+            diff = str(item.get("difficulty", "")).strip()
+            if diff:
+                task_stats[k]["difficulties"].append(diff)
+
+        prob = str(row.get("problems_encountered", "") or "").strip()
+        sugg = str(row.get("improvement_suggestions", "") or "").strip()
+        if prob or sugg:
+            issues_and_suggestions.append(
+                {
+                    "feedback_code": str(row["feedback_code"]),
+                    "participant_id": str(row["participant_id"]),
+                    "participant_name": str(row.get("participant_name", "") or ""),
+                    "testing_date": str(row["testing_date"]),
+                    "problems": prob,
+                    "suggestions": sugg,
+                }
+            )
+
+    summary_rows = []
+    total_completed_tasks = 0
+    for t in USABILITY_TASKS:
+        st_data = task_stats[t["key"]]
+        comp_total = st_data["completed"] + st_data["completed_with_hint"]
+        total_completed_tasks += comp_total
+        times = st_data["times"]
+        avg_t = round(sum(times) / len(times), 1) if times else 0.0
+        diffs = st_data["difficulties"]
+        common_diff = max(set(diffs), key=diffs.count) if diffs else "N/A"
+        summary_rows.append(
+            {
+                "task_label": st_data["task_label"],
+                "completed": st_data["completed"],
+                "completed_with_hint": st_data["completed_with_hint"],
+                "not_completed": st_data["not_completed"],
+                "completion_rate_pct": round((comp_total / total_p) * 100.0, 1),
+                "avg_time_seconds": avg_t,
+                "most_common_difficulty": common_diff,
+            }
+        )
+
+    task_summary_df = pd.DataFrame(summary_rows, columns=task_cols)
+    overall_comp_pct = round(
+        (total_completed_tasks / (total_p * len(USABILITY_TASKS))) * 100.0, 1
+    )
+
+    common_problem_tasks: list[dict[str, Any]] = []
+    for t in USABILITY_TASKS:
+        st_data = task_stats[t["key"]]
+        hint_cnt = int(st_data["completed_with_hint"])
+        fail_cnt = int(st_data["not_completed"])
+        hard_cnt = sum(1 for d in st_data["difficulties"] if d in ("Difficult", "Very Difficult"))
+        friction_total = fail_cnt * 2 + hint_cnt + hard_cnt
+        if friction_total > 0:
+            common_problem_tasks.append(
+                {
+                    "task_label": st_data["task_label"],
+                    "not_completed": fail_cnt,
+                    "completed_with_hint": hint_cnt,
+                    "difficult_count": hard_cnt,
+                    "friction_score": friction_total,
+                }
+            )
+    common_problem_tasks.sort(key=lambda item: item["friction_score"], reverse=True)
+
+    return {
+        "total_participants": total_p,
+        "average_sus_score": avg_sus,
+        "min_sus_score": min_sus,
+        "max_sus_score": max_sus,
+        "sus_band": interpret_sus_band(avg_sus),
+        "avg_overall_experience": round(float(df["overall_experience"].mean()), 2),
+        "avg_ease_of_navigation": round(float(df["ease_of_navigation"].mean()), 2),
+        "avg_design_readability": round(float(df["design_readability"].mean()), 2),
+        "avg_mobile_usability": round(float(df["mobile_usability"].mean()), 2),
+        "overall_task_completion_pct": overall_comp_pct,
+        "task_summary_df": task_summary_df,
+        "common_problem_tasks": common_problem_tasks,
+        "issues_and_suggestions": issues_and_suggestions,
+        "records_df": df,
+    }
+
+
+def insert_usability_finding(
+    payload: dict[str, Any], db_path: Path | str | None = None
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Validate and save a genuine usability finding with Critical/Major/Minor severity."""
+    init_db(db_path)
+
+    workflow_section = str(payload.get("workflow_section", "")).strip()
+    severity = str(payload.get("severity", "")).strip()
+    issue_desc = str(payload.get("issue_description", "")).strip()
+    recommendation = str(payload.get("recommendation", "")).strip()
+    linked_participants = str(payload.get("linked_participants", "")).strip()
+
+    if not workflow_section:
+        return False, "Please select the workflow section or screen.", None
+    if severity not in FINDING_SEVERITIES:
+        return False, "Severity must be Critical, Major, or Minor.", None
+    try:
+        affected_count = int(payload.get("affected_count", 0))
+    except (TypeError, ValueError):
+        return False, "Participants affected must be an integer >= 1.", None
+    if affected_count < 1:
+        return False, "Participants affected must be at least 1.", None
+    if not issue_desc:
+        return False, "Observed usability issue description is required.", None
+    if not recommendation:
+        return False, "Concrete improvement recommendation is required.", None
+
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection(db_path) as conn:
+        dup = conn.execute(
+            """
+            SELECT finding_code FROM usability_findings
+            WHERE LOWER(workflow_section) = LOWER(?) AND LOWER(issue_description) = LOWER(?)
+            """,
+            (workflow_section, issue_desc),
+        ).fetchone()
+        if dup:
+            return False, f"Duplicate finding already logged ({dup['finding_code']}).", None
+
+        max_id_row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM usability_findings"
+        ).fetchone()
+        next_num = int(max_id_row["max_id"]) + 1
+        finding_code = f"UFND-{next_num:04d}-{uuid.uuid4().hex[:4].upper()}"
+        cur = conn.execute(
+            """
+            INSERT INTO usability_findings (
+                finding_code, workflow_section, severity, affected_count,
+                linked_participants, issue_description, recommendation, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                finding_code,
+                workflow_section,
+                severity,
+                affected_count,
+                linked_participants,
+                issue_desc,
+                recommendation,
+                now_iso,
+            ),
+        )
+        created = conn.execute(
+            "SELECT * FROM usability_findings WHERE id = ?", (int(cur.lastrowid),)
+        ).fetchone()
+        return True, "SAVED", dict(created) if created else None
+
+
+def fetch_usability_findings(db_path: Path | str | None = None) -> pd.DataFrame:
+    """Return logged usability findings ordered by severity (Critical -> Major -> Minor)."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query(
+            """
+            SELECT * FROM usability_findings
+            ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 ELSE 3 END, id DESC
+            """,
+            conn,
+        )
+
+
+def get_usability_findings_counts(db_path: Path | str | None = None) -> dict[str, int]:
+    """Return severity counts across logged usability findings."""
+    df = fetch_usability_findings(db_path)
+    if df.empty:
+        return {"total": 0, "Critical": 0, "Major": 0, "Minor": 0}
+    counts = df["severity"].value_counts().to_dict()
+    return {
+        "total": int(len(df)),
+        "Critical": int(counts.get("Critical", 0)),
+        "Major": int(counts.get("Major", 0)),
+        "Minor": int(counts.get("Minor", 0)),
+    }
+
+
+def insert_v2_improvement(
+    payload: dict[str, Any], db_path: Path | str | None = None
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Save a Version 2 improvement plan item grounded in submitted feedback or findings."""
+    init_db(db_path)
+
+    priority = str(payload.get("priority", "")).strip()
+    target_section = str(payload.get("target_section", "")).strip()
+    action = str(payload.get("improvement_action", "")).strip()
+    metric = str(payload.get("verification_metric", "")).strip()
+    finding_code = str(payload.get("finding_code", "")).strip()
+    status = str(payload.get("status", "Planned")).strip() or "Planned"
+
+    if priority not in V2_PRIORITIES:
+        return False, "Please select a valid Version 2 priority level.", None
+    if not target_section:
+        return False, "Target workflow section or file is required.", None
+    if not action:
+        return False, "Planned Version 2 improvement description is required.", None
+    if not metric:
+        return False, "Verification metric or target outcome is required.", None
+    if status not in V2_STATUSES:
+        return False, "Invalid Version 2 plan status.", None
+
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection(db_path) as conn:
+        max_id_row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM v2_improvement_plan"
+        ).fetchone()
+        next_num = int(max_id_row["max_id"]) + 1
+        plan_code = f"V2-{next_num:04d}-{uuid.uuid4().hex[:4].upper()}"
+        cur = conn.execute(
+            """
+            INSERT INTO v2_improvement_plan (
+                plan_code, finding_code, priority, target_section,
+                improvement_action, verification_metric, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan_code,
+                finding_code,
+                priority,
+                target_section,
+                action,
+                metric,
+                status,
+                now_iso,
+                now_iso,
+            ),
+        )
+        created = conn.execute(
+            "SELECT * FROM v2_improvement_plan WHERE id = ?", (int(cur.lastrowid),)
+        ).fetchone()
+        return True, "SAVED", dict(created) if created else None
+
+
+def update_v2_improvement_status(
+    plan_id: int, new_status: str, db_path: Path | str | None = None
+) -> tuple[bool, str]:
+    """Update status (Planned / In Progress / Verified) for an existing Version 2 plan item."""
+    if new_status not in V2_STATUSES:
+        return False, "Invalid Version 2 status."
+    init_db(db_path)
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE v2_improvement_plan SET status = ?, updated_at = ? WHERE id = ?",
+            (new_status, now_iso, int(plan_id)),
+        )
+        if cur.rowcount == 0:
+            return False, "Version 2 item not found."
+        return True, f"Updated status to {new_status}."
+
+
+def fetch_v2_improvements(db_path: Path | str | None = None) -> pd.DataFrame:
+    """Return Version 2 improvement roadmap items ordered by Priority (P1 -> P2 -> P3)."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query(
+            """
+            SELECT * FROM v2_improvement_plan
+            ORDER BY CASE priority WHEN 'P1 - High' THEN 1 WHEN 'P2 - Medium' THEN 2 ELSE 3 END, id DESC
+            """,
+            conn,
+        )

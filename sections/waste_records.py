@@ -32,6 +32,27 @@ from db import (
 )
 
 
+_FILTER_DEFAULTS = {
+    "records_filter_search": "",
+    "records_filter_city": "All",
+    "records_filter_dept": "All",
+    "records_filter_cat": "All",
+    "records_filter_stream": "All",
+    "records_filter_status": "All",
+    "records_filter_source": "All",
+    "records_filter_sort": "Newest First",
+    "records_filter_use_date": False,
+}
+
+
+def _reset_records_filters() -> None:
+    """Reset all Step 4 search, dropdown, sort, and date filters safely."""
+    for key, default_val in _FILTER_DEFAULTS.items():
+        st.session_state[key] = default_val
+    st.session_state.pop("records_filter_start_date", None)
+    st.session_state.pop("records_filter_end_date", None)
+
+
 def render_waste_records(navigate_to: Callable[[str], None]) -> None:
     """Render Section 4: Waste Records."""
     st.subheader("4. Waste Records")
@@ -52,33 +73,54 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
             search_text = st.text_input(
                 "Search (Record ID, QR ID, Mill, Operator, Destination)",
                 placeholder="e.g., WT-0001 or JM-KOL-01",
+                key="records_filter_search",
             )
         with f2:
-            city_filter = st.selectbox("City", ["All", *cities])
+            city_filter = st.selectbox("City", ["All", *cities], key="records_filter_city")
         with f3:
-            dept_filter = st.selectbox("Department", ["All", *departments])
+            dept_filter = st.selectbox("Department", ["All", *departments], key="records_filter_dept")
         with f4:
-            cat_filter = st.selectbox("Waste Category", ["All", *WASTE_CATEGORIES])
+            cat_filter = st.selectbox("Waste Category", ["All", *WASTE_CATEGORIES], key="records_filter_cat")
 
         d1, d2, d3, d4 = st.columns(4)
         with d1:
-            stream_filter = st.selectbox("Recovery Stream", ["All", *RECOVERY_STREAMS])
+            stream_filter = st.selectbox("Recovery Stream", ["All", *RECOVERY_STREAMS], key="records_filter_stream")
         with d2:
-            status_filter = st.selectbox("Collection Status", ["All", *COLLECTION_STATUSES])
+            status_filter = st.selectbox("Collection Status", ["All", *COLLECTION_STATUSES], key="records_filter_status")
         with d3:
             source_filter = st.selectbox(
                 "Record Source",
                 ["All", "SAMPLE_DEMO", "LIVE_ENTRY", "OFFLINE_SYNCED"],
+                key="records_filter_source",
             )
         with d4:
             sort_by = st.selectbox(
                 "Sort Records By",
                 ["Newest First", "Oldest First", "Highest Weight (kg)", "Lowest Weight (kg)"],
+                key="records_filter_sort",
             )
 
-        dt1, dt2 = st.columns([1, 2])
+        active_filters = sum(
+            [
+                bool(search_text.strip()),
+                city_filter != "All",
+                dept_filter != "All",
+                cat_filter != "All",
+                stream_filter != "All",
+                status_filter != "All",
+                source_filter != "All",
+            ]
+        )
+
+        dt1, dt2, dt3 = st.columns([1.15, 1.85, 1.0])
         with dt1:
-            use_date_filter = st.checkbox("Filter by Collection Date Range", value=False)
+            use_date_filter = st.checkbox(
+                "Filter by Collection Date Range",
+                value=False,
+                key="records_filter_use_date",
+            )
+        if use_date_filter:
+            active_filters += 1
         with dt2:
             start_date_str = None
             end_date_str = None
@@ -87,13 +129,33 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
                 today = datetime.now().date()
                 c_start, c_end = st.columns(2)
                 with c_start:
-                    start_date = st.date_input("From", value=today - timedelta(days=7))
+                    start_date = st.date_input(
+                        "From",
+                        value=today - timedelta(days=7),
+                        key="records_filter_start_date",
+                    )
                 with c_end:
-                    end_date = st.date_input("To", value=today)
+                    end_date = st.date_input(
+                        "To",
+                        value=today,
+                        key="records_filter_end_date",
+                    )
                 if start_date > end_date:
                     date_range_invalid = True
                 start_date_str = start_date.isoformat()
                 end_date_str = end_date.isoformat()
+            elif active_filters > 0:
+                st.caption(f"**{active_filters} active filter(s)** narrowing the record list.")
+            else:
+                st.caption("Showing all active records (no filters applied).")
+        with dt3:
+            st.button(
+                "Reset All Filters",
+                on_click=_reset_records_filters,
+                disabled=(active_filters == 0 and sort_by == "Newest First"),
+                use_container_width=True,
+                key="records_reset_filters_top",
+            )
 
     if date_range_invalid:
         st.warning("Invalid date range: 'From' date cannot be after 'To' date.")
@@ -126,9 +188,27 @@ def render_waste_records(navigate_to: Callable[[str], None]) -> None:
     m4.metric("With Photo Evidence", photo_count)
 
     if df.empty:
-        st.info("No records match the current filters.")
-        if st.button("Record New Waste Entry →", type="primary"):
-            navigate_to("QR Code Scanner")
+        if active_filters > 0:
+            st.warning(
+                f"No records match your {active_filters} active filter(s). "
+                "Reset filters to view saved waste entries."
+            )
+            e1, e2 = st.columns(2)
+            with e1:
+                st.button(
+                    "Reset All Filters",
+                    type="primary",
+                    on_click=_reset_records_filters,
+                    use_container_width=True,
+                    key="records_reset_filters_empty",
+                )
+            with e2:
+                if st.button("Record New Waste Entry →", use_container_width=True):
+                    navigate_to("QR Code Scanner")
+        else:
+            st.info("No active waste records stored yet.")
+            if st.button("Record New Waste Entry →", type="primary"):
+                navigate_to("QR Code Scanner")
         return
 
     display_df = df[

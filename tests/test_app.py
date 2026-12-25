@@ -18,20 +18,32 @@ from PIL import Image
 from config import (
     DEMO_COLLECTION_POINTS,
     DEPARTMENTS,
+    USABILITY_TASKS,
     WASTE_CATEGORIES,
     WASTE_CATEGORY_META,
+    WEIGHT_UNITS,
+    convert_weight_to_kg,
     get_display_db_path,
     get_supervisor_pin,
     is_supervisor_pin_configured,
 )
 from db import (
     apply_authorised_correction,
+    compute_sus_score,
     enqueue_offline_record,
+    fetch_usability_feedback,
+    fetch_usability_findings,
+    fetch_v2_improvements,
     fetch_waste_records,
     get_all_correction_history,
     get_correction_history,
     get_dashboard_summary,
     get_supervisor_alerts,
+    get_usability_findings_counts,
+    get_usability_summary,
+    insert_usability_feedback,
+    insert_usability_finding,
+    insert_v2_improvement,
     insert_waste_record,
     list_pending_sync,
     load_photo_bytes,
@@ -40,6 +52,7 @@ from db import (
     soft_delete_waste_record,
     sync_pending_records,
     update_record_photo,
+    update_v2_improvement_status,
 )
 from qr_utils import (
     build_sample_qrs_zip_bytes,
@@ -47,7 +60,12 @@ from qr_utils import (
     generate_qr_png_bytes,
     resolve_collection_point_from_qr,
 )
-from report_utils import compute_period_summaries, generate_pdf_report_bytes
+from report_utils import (
+    build_usability_export_df,
+    compute_period_summaries,
+    generate_pdf_report_bytes,
+    generate_usability_pdf_bytes,
+)
 from seed_data import seed_database
 
 
@@ -715,6 +733,317 @@ def test_no_assignment_text_in_ui(
             rendered_strings.append(str(btn.label))
         combined = "\n".join(rendered_strings).lower()
         assert "assignment" not in combined, f"Found 'assignment' text in section {section}"
+
+
+def test_weight_unit_kg_and_gram_conversion_in_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert WEIGHT_UNITS == ["kg", "g"]
+    assert convert_weight_to_kg(42.5, "kg") == 42.5
+    assert convert_weight_to_kg(750.0, "g") == 0.75
+    assert convert_weight_to_kg(25.0, "g") == 0.025
+
+    monkeypatch.setenv("ECOFORGE_DB_PATH", str(tmp_path / "gram_unit_test.db"))
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+
+    next(b for b in at.button if "Decode Sample PNG with OpenCV" in b.label).click().run()
+    next(b for b in at.button if "Proceed to Step 2" in b.label).click().run()
+    assert at.session_state["active_section"] == "Waste Weighing"
+
+    # Switch to grams ('g'), weigh 1250 g, confirm and carry into Step 3.
+    at.radio[0].set_value("g").run()
+    at.number_input[0].set_value(1250.0)
+    at.checkbox[0].set_value(True)
+    next(b for b in at.button if "Confirm Weight" in b.label).click().run()
+    assert not at.exception
+    assert at.session_state["active_section"] == "Waste Recording"
+    assert at.session_state["weighed_payload"]["entered_unit"] == "g"
+    assert at.session_state["weighed_payload"]["measured_weight_kg"] == 1.25
+
+    # Submit directly in Step 3 and confirm SQLite saved exact normalized kg (1.25 kg).
+    next(b for b in at.button if "Submit & Save Waste Record" in b.label).click().run()
+    assert not at.exception
+    assert at.session_state["last_submission_receipt"]["mode"] == "ONLINE_SAVED"
+    assert at.session_state["last_submission_receipt"]["weight"] == 1.25
+
+    # Also test switching unit directly in Step 3 to 'g' (650 g -> 0.65 kg).
+    at.radio[0].set_value("g").run()
+    at.number_input[0].set_value(650.0)
+    next(b for b in at.button if "Submit & Save Waste Record" in b.label).click().run()
+    assert not at.exception
+    assert at.session_state["last_submission_receipt"]["weight"] == 0.65
+
+
+def test_usability_step3_receipt_dismiss_and_step4_filter_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Assignment 7 usability fixes: prominent Step 3 receipt dismiss and Step 4 filter reset."""
+    monkeypatch.setenv("ECOFORGE_DB_PATH", str(tmp_path / "usability_fix_test.db"))
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    # Fix #1: Step 3 confirmation receipt appears and can be dismissed cleanly.
+    at.sidebar.radio[0].set_value("Waste Recording").run()
+    assert not at.exception
+    at.number_input[0].set_value(8.25)
+    next(b for b in at.button if "Submit & Save Waste Record" in b.label).click().run()
+    assert not at.exception
+    assert at.session_state["last_submission_receipt"]["weight"] == 8.25
+    assert any("Saved to SQLite!" in s.value for s in at.success)
+
+    dismiss_btn = next(b for b in at.button if b.label == "Dismiss")
+    dismiss_btn.click().run()
+    assert not at.exception
+    assert "last_submission_receipt" not in at.session_state
+
+    # Fix #2: Step 4 active filter warning + one-click Reset All Filters recovery.
+    at.sidebar.radio[0].set_value("Waste Records").run()
+    assert not at.exception
+    at.text_input[0].set_value("ZZZ-NO-MATCH-999").run()
+    assert not at.exception
+    assert any("No records match your 1 active filter(s)" in w.value for w in at.warning)
+
+    reset_btn = next(b for b in at.button if b.label == "Reset All Filters")
+    reset_btn.click().run()
+    assert not at.exception
+    assert at.text_input[0].value == ""
+    assert len(at.dataframe) >= 1
+
+
+def test_usability_sus_scoring_persistence_and_exports(temp_db: Path) -> None:
+    """Verify exact Brooke SUS math, empty-start guarantee, duplicate prevention, and CSV/PDF export."""
+    assert compute_sus_score([3, 3, 3, 3, 3, 3, 3, 3, 3, 3]) == 50.0
+    assert compute_sus_score([5, 1, 5, 1, 5, 1, 5, 1, 5, 1]) == 100.0
+    assert compute_sus_score([1, 5, 1, 5, 1, 5, 1, 5, 1, 5]) == 0.0
+    assert compute_sus_score([4, 2, 5, 2, 4, 2, 5, 2, 4, 1]) == 82.5
+
+    with pytest.raises(ValueError):
+        compute_sus_score([3, 3, 3])
+    with pytest.raises(ValueError):
+        compute_sus_score([6, 3, 3, 3, 3, 3, 3, 3, 3, 3])
+
+    # Must start completely empty (zero fabricated participant data).
+    empty_summary = get_usability_summary(db_path=temp_db)
+    assert empty_summary["total_participants"] == 0
+    assert empty_summary["records_df"].empty
+    empty_pdf = generate_usability_pdf_bytes(empty_summary, empty_summary["records_df"])
+    assert empty_pdf.startswith(b"%PDF")
+
+    # Reject missing Participant ID.
+    bad_ok, bad_msg, _ = insert_usability_feedback(
+        {
+            "participant_id": "   ",
+            "testing_date": "2026-12-25",
+            "tasks": [],
+            "overall_experience": 4,
+            "ease_of_navigation": 4,
+            "design_readability": 4,
+            "mobile_usability": 4,
+            "sus_answers": [4, 2, 4, 2, 4, 2, 4, 2, 4, 2],
+        },
+        db_path=temp_db,
+    )
+    assert not bad_ok
+    assert "Participant ID" in bad_msg
+
+    sample_tasks_p1 = [
+        {"key": "qr_scanner", "completion": "Completed", "difficulty": "Very Easy", "time_seconds": 25, "comments": "Smooth"},
+        {"key": "waste_weighing", "completion": "Completed", "difficulty": "Easy", "time_seconds": 30, "comments": ""},
+        {"key": "waste_recording", "completion": "Completed", "difficulty": "Easy", "time_seconds": 55, "comments": ""},
+        {"key": "waste_records", "completion": "Completed With Hint", "difficulty": "Neutral", "time_seconds": 45, "comments": "Needed hint for date toggle"},
+        {"key": "supervisor_dashboard", "completion": "Completed", "difficulty": "Easy", "time_seconds": 35, "comments": ""},
+    ]
+    ok1, _, rec1 = insert_usability_feedback(
+        {
+            "participant_id": "P1",
+            "participant_name": "Tester One",
+            "testing_date": "2026-12-25",
+            "device_type": "Desktop",
+            "tasks": sample_tasks_p1,
+            "overall_experience": 4,
+            "ease_of_navigation": 4,
+            "design_readability": 5,
+            "mobile_usability": 4,
+            "problems_encountered": "Date range toggle took a moment to spot.",
+            "improvement_suggestions": "Highlight date filter label.",
+            "sus_answers": [4, 2, 5, 2, 4, 2, 5, 2, 4, 1],  # 82.5
+        },
+        db_path=temp_db,
+    )
+    assert ok1 and rec1 is not None
+    assert rec1["sus_score"] == 82.5
+    assert rec1["tasks_completed_count"] == 5
+
+    # Reject duplicate Participant ID regardless of case.
+    dup_ok, dup_msg, _ = insert_usability_feedback(
+        {
+            "participant_id": "p1",
+            "testing_date": "2026-12-25",
+            "tasks": sample_tasks_p1,
+            "overall_experience": 4,
+            "ease_of_navigation": 4,
+            "design_readability": 4,
+            "mobile_usability": 4,
+            "sus_answers": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+        },
+        db_path=temp_db,
+    )
+    assert not dup_ok
+    assert "already exists" in dup_msg
+
+    ok2, _, rec2 = insert_usability_feedback(
+        {
+            "participant_id": "P2",
+            "testing_date": "2026-12-25",
+            "device_type": "Mobile",
+            "tasks": sample_tasks_p1[:-1] + [
+                {"key": "supervisor_dashboard", "completion": "Not Completed", "difficulty": "Difficult", "time_seconds": 90, "comments": "Mobile scroll"},
+            ],
+            "overall_experience": 3,
+            "ease_of_navigation": 3,
+            "design_readability": 4,
+            "mobile_usability": 3,
+            "problems_encountered": "Needed scrolling on mobile dashboard.",
+            "improvement_suggestions": "Keep KPI strip compact on phones.",
+            "sus_answers": [3, 3, 4, 2, 3, 3, 4, 3, 3, 2],  # Odd: 2+3+2+3+2=12; Even: 2+3+2+2+3=12 => 24*2.5=60.0
+        },
+        db_path=temp_db,
+    )
+    assert ok2 and rec2 is not None
+    assert rec2["sus_score"] == 60.0
+    assert rec2["tasks_completed_count"] == 4
+
+    summary = get_usability_summary(db_path=temp_db)
+    assert summary["total_participants"] == 2
+    assert summary["average_sus_score"] == 71.2 or summary["average_sus_score"] == 71.3
+    assert summary["overall_task_completion_pct"] == 90.0
+    assert len(summary["issues_and_suggestions"]) == 2
+    assert len(summary["common_problem_tasks"]) == 2
+    assert summary["common_problem_tasks"][0]["task_label"] == "Supervisor Dashboard and Report Export"
+
+    df = fetch_usability_feedback(db_path=temp_db)
+    export_df = build_usability_export_df(df)
+    assert len(export_df) == 2
+    assert set(export_df["Participant ID"]) == {"P1", "P2"}
+
+    pdf_bytes = generate_usability_pdf_bytes(summary, df)
+    assert pdf_bytes.startswith(b"%PDF")
+    streams = re.findall(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S)
+    pdf_text = b"".join(zlib.decompress(st) for st in streams if st.startswith(b"x")).decode(
+        "latin-1", "ignore"
+    )
+    assert "Tester One" in pdf_text
+    assert "82.5" in pdf_text
+    assert "60.0" in pdf_text
+
+
+def test_usability_feedback_ui_submission_and_report_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Section 6 blank defaults, validation, SUS scoring, Findings, V2 Plan, and SQLite persistence."""
+    db_file = tmp_path / "uf_ui_test.db"
+    monkeypatch.setenv("ECOFORGE_DB_PATH", str(db_file))
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    next(b for b in at.button if b.label == "6. Usability Feedback").click().run()
+    assert not at.exception
+    assert at.session_state["active_section"] == "Usability Feedback"
+
+    # Empty Participant ID triggers validation error without writing to DB.
+    next(b for b in at.button if "Submit & Save Usability Feedback" in b.label).click().run()
+    assert not at.exception
+    assert any("Participant ID is required" in e.value for e in at.error)
+    assert fetch_usability_feedback(db_path=db_file).empty
+
+    # Filling only Participant ID while tasks/ratings remain blank triggers validation error.
+    next(t for t in at.text_input if t.key == "uf_participant_id").set_value("P1")
+    next(b for b in at.button if "Submit & Save Usability Feedback" in b.label).click().run()
+    assert not at.exception
+    assert any("Please select completion status" in e.value for e in at.error)
+    assert fetch_usability_feedback(db_path=db_file).empty
+
+    # Fill all 5 tasks, ratings, observations, suggestions, and all 10 SUS ratings (score = 82.5).
+    for idx, t_meta in enumerate(USABILITY_TASKS):
+        tk = t_meta["key"]
+        next(s for s in at.selectbox if s.key == f"uf_task_comp_{tk}").set_value("Completed")
+        next(s for s in at.selectbox if s.key == f"uf_task_diff_{tk}").set_value("Easy")
+        next(n for n in at.number_input if n.key == f"uf_task_time_{tk}").set_value(20 + idx * 5)
+
+    for rk in ["uf_overall_experience", "uf_ease_of_navigation", "uf_design_readability", "uf_mobile_usability"]:
+        next(r for r in at.radio if r.key == rk).set_value(4)
+
+    next(t for t in at.text_area if t.key == "uf_problems").set_value("Needed brief look for Reset Filters button.")
+    next(t for t in at.text_area if t.key == "uf_suggestions").set_value("Keep button labels concise on desktop.")
+
+    sus_pattern = [4, 2, 5, 2, 4, 2, 5, 2, 4, 1]  # 82.5
+    for q_idx, val in enumerate(sus_pattern, start=1):
+        next(r for r in at.radio if r.key == f"uf_sus_q{q_idx}").set_value(val)
+
+    next(b for b in at.button if "Submit & Save Usability Feedback" in b.label).click().run()
+    assert not at.exception
+
+    receipt = at.session_state["last_usability_receipt"]
+    assert receipt["participant_id"] == "P1"
+    assert receipt["sus_score"] == 82.5
+    assert any("Saved evaluation" in s.value for s in at.success)
+
+    saved_df = fetch_usability_feedback(db_path=db_file)
+    assert len(saved_df) == 1
+    assert float(saved_df.iloc[0]["sus_score"]) == 82.5
+    assert len(at.dataframe) >= 3
+    assert any(m.label == "Average SUS Score" and "82.5" in str(m.value) for m in at.metric)
+
+    # Also test Usability Findings + Version 2 Improvement Plan in DB & PDF export.
+    f_ok, _, f_rec = insert_usability_finding(
+        {
+            "workflow_section": "4. Waste Records",
+            "severity": "Major",
+            "affected_count": 2,
+            "linked_participants": "P1",
+            "issue_description": "Participants hesitated before noticing the filter reset button.",
+            "recommendation": "Highlight Reset All Filters when filters return 0 records.",
+        },
+        db_path=db_file,
+    )
+    assert f_ok and f_rec is not None
+    counts = get_usability_findings_counts(db_path=db_file)
+    assert counts["Major"] == 1 and counts["total"] == 1
+
+    v2_ok, _, v2_rec = insert_v2_improvement(
+        {
+            "finding_code": f_rec["finding_code"],
+            "priority": "P1 - High",
+            "target_section": "4. Waste Records",
+            "improvement_action": "Add highlighted primary Reset Filters CTA in empty-filter state.",
+            "verification_metric": "0 filter-recovery failures in V2 retest.",
+        },
+        db_path=db_file,
+    )
+    assert v2_ok and v2_rec is not None
+    upd_ok, _ = update_v2_improvement_status(int(v2_rec["id"]), "Verified", db_path=db_file)
+    assert upd_ok
+    v2_df = fetch_v2_improvements(db_path=db_file)
+    assert v2_df.iloc[0]["status"] == "Verified"
+
+    summary = get_usability_summary(db_path=db_file)
+    findings_df = fetch_usability_findings(db_path=db_file)
+    pdf_bytes = generate_usability_pdf_bytes(summary, saved_df, findings_df=findings_df, v2_df=v2_df)
+    assert pdf_bytes.startswith(b"%PDF")
+    streams = re.findall(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S)
+    pdf_text = b"".join(zlib.decompress(st) for st in streams if st.startswith(b"x")).decode("latin-1", "ignore")
+    assert f_rec["finding_code"] in pdf_text
+    assert v2_rec["plan_code"] in pdf_text
+
+
+
+
 
 
 

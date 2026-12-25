@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
 from fpdf import FPDF
 
-from config import APP_NAME, CONCEPT_SCOPE, get_category_meta
+from config import APP_NAME, CONCEPT_SCOPE, USABILITY_TASKS, get_category_meta
+from db import interpret_sus_band
 
 
 def _pdf_safe(text: Any) -> str:
@@ -286,6 +288,262 @@ def generate_pdf_report_bytes(
         ["Record ID", "Collected At", "Department", "Category", "Kg", "Status", "Source"],
         rec_rows,
         [27, 30, 32, 32, 18, 25, 26],
+    )
+
+    return bytes(pdf.output())
+
+
+def build_usability_export_df(records_df: pd.DataFrame) -> pd.DataFrame:
+    """Flatten SQLite usability feedback rows into an analysis-ready DataFrame for CSV export."""
+    if records_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "Feedback ID",
+                "Participant ID",
+                "Participant Name",
+                "Testing Date",
+                "Device",
+                "Tasks Completed (/5)",
+                "SUS Score",
+                "SUS Band",
+                "Overall Experience (1-5)",
+                "Ease of Navigation (1-5)",
+                "Design & Readability (1-5)",
+                "Mobile Usability (1-5)",
+                "Problems Encountered",
+                "Suggestions for Improvement",
+                "Submitted At",
+            ]
+        )
+
+    export_rows: list[dict[str, Any]] = []
+    for _, row in records_df.iterrows():
+        item: dict[str, Any] = {
+            "Feedback ID": str(row["feedback_code"]),
+            "Participant ID": str(row["participant_id"]),
+            "Participant Name": str(row.get("participant_name", "") or "Anonymous"),
+            "Testing Date": str(row["testing_date"]),
+            "Device": str(row.get("device_type", "Desktop")),
+            "Tasks Completed (/5)": int(row["tasks_completed_count"]),
+            "SUS Score": round(float(row["sus_score"]), 1),
+            "SUS Band": interpret_sus_band(float(row["sus_score"])),
+            "Overall Experience (1-5)": int(row["overall_experience"]),
+            "Ease of Navigation (1-5)": int(row["ease_of_navigation"]),
+            "Design & Readability (1-5)": int(row["design_readability"]),
+            "Mobile Usability (1-5)": int(row["mobile_usability"]),
+        }
+        try:
+            task_entries = {str(t.get("key", "")): t for t in json.loads(str(row["tasks_json"]))}
+        except json.JSONDecodeError:
+            task_entries = {}
+        for t_meta in USABILITY_TASKS:
+            t_data = task_entries.get(t_meta["key"], {})
+            lbl = t_meta["label"]
+            item[f"{lbl} - Completion"] = str(t_data.get("completion", ""))
+            item[f"{lbl} - Difficulty"] = str(t_data.get("difficulty", ""))
+            item[f"{lbl} - Time (s)"] = int(t_data.get("time_seconds", 0) or 0)
+            item[f"{lbl} - Comments"] = str(t_data.get("comments", ""))
+
+        try:
+            sus_vals = json.loads(str(row["sus_answers_json"]))
+        except json.JSONDecodeError:
+            sus_vals = []
+        for idx in range(10):
+            item[f"SUS Q{idx + 1}"] = sus_vals[idx] if idx < len(sus_vals) else ""
+
+        item["Problems Encountered"] = str(row.get("problems_encountered", "") or "")
+        item["Suggestions for Improvement"] = str(row.get("improvement_suggestions", "") or "")
+        item["Submitted At"] = str(row["created_at"])
+        export_rows.append(item)
+    return pd.DataFrame(export_rows)
+
+
+def generate_usability_pdf_bytes(
+    summary: dict[str, Any],
+    records_df: pd.DataFrame,
+    findings_df: pd.DataFrame | None = None,
+    v2_df: pd.DataFrame | None = None,
+) -> bytes:
+    """Render a structured ECOFORGE Usability Feedback, SUS, Findings & V2 Plan PDF report."""
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+
+    pdf.set_fill_color(27, 94, 32)
+    pdf.rect(10, 10, 190, 24, style="F")
+    pdf.set_xy(14, 13)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.cell(0, 7, _pdf_safe(f"{APP_NAME} - Usability Feedback & SUS Report"), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(14)
+    pdf.set_font("Helvetica", "", 9)
+    pdf.cell(
+        0,
+        5,
+        _pdf_safe(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Real Participant Submissions Only"),
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+    pdf.set_text_color(31, 41, 51)
+    pdf.set_y(38)
+
+    def _sec_title(title: str) -> None:
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_text_color(27, 94, 32)
+        pdf.cell(0, 7, _pdf_safe(title), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_text_color(31, 41, 51)
+
+    def _tbl(headers: list[str], rows: list[list[Any]], widths: list[int]) -> None:
+        pdf.set_fill_color(232, 245, 233)
+        pdf.set_font("Helvetica", "B", 8.5)
+        for h, w in zip(headers, widths):
+            pdf.cell(w, 6.5, _pdf_safe(h), border=1, fill=True)
+        pdf.ln()
+        pdf.set_font("Helvetica", "", 8.2)
+        if not rows:
+            pdf.cell(sum(widths), 6.5, "No recorded responses yet.", border=1)
+            pdf.ln()
+            return
+        for row in rows:
+            for val, w in zip(row, widths):
+                txt = _pdf_safe(val)
+                if len(txt) > int(w * 0.58) and w < 60:
+                    txt = txt[: max(3, int(w * 0.58) - 2)] + ".."
+                pdf.cell(w, 6, txt, border=1)
+            pdf.ln()
+
+    _sec_title("1. Usability Evaluation Summary")
+    total_p = int(summary["total_participants"])
+    _tbl(
+        ["Metric", "Measured Value", "Notes"],
+        [
+            ["Total Participants Recorded", total_p, "Real SQLite submissions (no fabricated scores)"],
+            ["Average SUS Score (0-100)", f"{summary['average_sus_score']:.1f}" if total_p else "N/A", str(summary["sus_band"])],
+            ["SUS Score Range", f"{summary['min_sus_score']:.1f} - {summary['max_sus_score']:.1f}" if total_p else "N/A", "Brooke (1996) standard formula"],
+            ["Overall Task Completion", f"{summary['overall_task_completion_pct']:.1f}%" if total_p else "N/A", "Across all 5 core workflow tasks"],
+            ["Avg Experience / Navigation", f"{summary['avg_overall_experience']:.2f} / {summary['avg_ease_of_navigation']:.2f}" if total_p else "N/A", "1-5 Likert rating scale"],
+            ["Avg Design / Mobile Usability", f"{summary['avg_design_readability']:.2f} / {summary['avg_mobile_usability']:.2f}" if total_p else "N/A", "1-5 Likert rating scale"],
+        ],
+        [58, 42, 90],
+    )
+    pdf.ln(3)
+
+    _sec_title("2. Five-Task Completion Summary")
+    t_df = summary["task_summary_df"]
+    t_rows = [
+        [
+            r["task_label"],
+            int(r["completed"]),
+            int(r["completed_with_hint"]),
+            int(r["not_completed"]),
+            f"{float(r['completion_rate_pct']):.1f}%",
+            f"{float(r['avg_time_seconds']):.1f}s",
+            r["most_common_difficulty"],
+        ]
+        for _, r in t_df.iterrows()
+    ]
+    _tbl(
+        ["Task", "Done", "Hint", "Fail", "Rate %", "Avg Time", "Typical Difficulty"],
+        t_rows,
+        [62, 14, 14, 14, 22, 24, 40],
+    )
+    pdf.ln(3)
+
+    _sec_title("3. Participant-Wise SUS & Feedback Overview")
+    p_rows = [
+        [
+            r["participant_id"],
+            str(r.get("participant_name", "") or "Anonymous"),
+            r["testing_date"],
+            r.get("device_type", "Desktop"),
+            f"{int(r['tasks_completed_count'])}/5",
+            f"{float(r['sus_score']):.1f}",
+            interpret_sus_band(float(r["sus_score"])),
+        ]
+        for _, r in records_df.iterrows()
+    ]
+    _tbl(
+        ["ID", "Name", "Date", "Device", "Tasks", "SUS", "Interpretation Band"],
+        p_rows,
+        [20, 34, 24, 22, 16, 18, 56],
+    )
+    pdf.ln(3)
+
+    _sec_title("4. Usability Issues & Improvement Suggestions")
+    notes_items = summary.get("issues_and_suggestions", [])
+    if not notes_items:
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(0, 6, "No problems or improvement suggestions recorded yet.", new_x="LMARGIN", new_y="NEXT")
+    else:
+        for item in notes_items:
+            pdf.set_x(10)
+            pdf.set_font("Helvetica", "B", 8.5)
+            pdf.cell(
+                190,
+                5.5,
+                _pdf_safe(f"{item['participant_id']} ({item['testing_date']}) - {item['feedback_code']}"),
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
+            pdf.set_font("Helvetica", "", 8.2)
+            if item["problems"]:
+                pdf.set_x(10)
+                pdf.multi_cell(
+                    190,
+                    4.8,
+                    _pdf_safe(f"Problems Encountered: {item['problems']}"),
+                    new_x="LMARGIN",
+                    new_y="NEXT",
+                )
+            if item["suggestions"]:
+                pdf.set_x(10)
+                pdf.multi_cell(
+                    190,
+                    4.8,
+                    _pdf_safe(f"Suggestions: {item['suggestions']}"),
+                    new_x="LMARGIN",
+                    new_y="NEXT",
+                )
+            pdf.ln(1)
+
+    pdf.ln(3)
+    _sec_title("5. Usability Findings (Critical / Major / Minor)")
+    f_df = findings_df if findings_df is not None else pd.DataFrame()
+    f_rows = [
+        [
+            r["finding_code"],
+            r["severity"],
+            r["workflow_section"],
+            int(r["affected_count"]),
+            r["issue_description"],
+            r["recommendation"],
+        ]
+        for _, r in f_df.iterrows()
+    ]
+    _tbl(
+        ["Code", "Severity", "Section", "Aff.", "Observed Issue", "Recommendation"],
+        f_rows,
+        [28, 18, 30, 12, 51, 51],
+    )
+
+    pdf.ln(3)
+    _sec_title("6. Version 2 Improvement Plan")
+    v_df = v2_df if v2_df is not None else pd.DataFrame()
+    v_rows = [
+        [
+            r["plan_code"],
+            r["priority"],
+            r["finding_code"] or "-",
+            r["target_section"],
+            r["improvement_action"],
+            r["status"],
+        ]
+        for _, r in v_df.iterrows()
+    ]
+    _tbl(
+        ["Plan ID", "Priority", "Linked", "Section", "Planned Improvement", "Status"],
+        v_rows,
+        [26, 20, 28, 30, 64, 22],
     )
 
     return bytes(pdf.output())

@@ -22,6 +22,44 @@ WORKFLOW_SECTIONS = [
     "Waste Recording",
     "Waste Records",
     "Supervisor Dashboard",
+    "Usability Feedback",
+]
+
+USABILITY_TASKS = [
+    {"key": "qr_scanner", "label": "QR Code Scanner"},
+    {"key": "waste_weighing", "label": "Waste Weighing"},
+    {"key": "waste_recording", "label": "Waste Recording"},
+    {"key": "waste_records", "label": "Waste Records Search and Filtering"},
+    {"key": "supervisor_dashboard", "label": "Supervisor Dashboard and Report Export"},
+]
+
+TASK_COMPLETION_OPTIONS = ["Completed", "Completed With Hint", "Not Completed"]
+TASK_DIFFICULTY_OPTIONS = ["Very Easy", "Easy", "Neutral", "Difficult", "Very Difficult"]
+
+FINDING_SEVERITIES = ["Critical", "Major", "Minor"]
+V2_PRIORITIES = ["P1 - High", "P2 - Medium", "P3 - Low"]
+V2_STATUSES = ["Planned", "In Progress", "Verified"]
+USABILITY_FINDING_SECTIONS = [
+    "1. QR Code Scanner",
+    "2. Waste Weighing",
+    "3. Waste Recording",
+    "4. Waste Records",
+    "5. Supervisor Dashboard",
+    "6. Usability Feedback",
+    "General / Mobile Layout",
+]
+
+SUS_STATEMENTS = [
+    "I think that I would like to use this system frequently.",
+    "I found the system unnecessarily complex.",
+    "I thought the system was easy to use.",
+    "I think that I would need the support of a technical person to be able to use this system.",
+    "I found the various functions in this system were well integrated.",
+    "I thought there was too much inconsistency in this system.",
+    "I would imagine that most people would learn to use this system very quickly.",
+    "I found the system very awkward to use.",
+    "I felt very confident using the system.",
+    "I needed to learn a lot of things before I could get going with this system.",
 ]
 
 WASTE_CATEGORIES = [
@@ -175,6 +213,16 @@ DESTINATION_ALIASES = {
 MAX_SINGLE_WEIGHT_KG = 2500.0
 HIGH_WEIGHT_WARNING_KG = 500.0
 DEFAULT_HIGH_BATCH_ALERT_KG = 60.0
+WEIGHT_UNITS = ["kg", "g"]
+
+
+def convert_weight_to_kg(value: float, unit: str = "kg") -> float:
+    """Convert a scale reading in 'kg' or 'g' into kilograms (kg)."""
+    cleaned_unit = (unit or "kg").strip().lower()
+    raw = float(value)
+    if cleaned_unit == "g":
+        return round(raw / 1000.0, 3)
+    return round(raw, 3)
 
 
 def normalize_waste_category(category: str) -> str:
