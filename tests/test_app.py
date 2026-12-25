@@ -1042,6 +1042,29 @@ def test_usability_feedback_ui_submission_and_report_view(
     assert v2_rec["plan_code"] in pdf_text
 
 
+def test_stale_sys_modules_recovery_on_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure sections/usability_feedback.py and app.py recover if sys.modules has a stale config."""
+    import sys
+    import types
+
+    stale_cfg = types.ModuleType("config")
+    stale_cfg.APP_NAME = "OLD"  # type: ignore[attr-defined]
+    stale_cfg.__file__ = "/some/other/config.py"
+    monkeypatch.setitem(sys.modules, "config", stale_cfg)
+    sys.modules.pop("sections.usability_feedback", None)
+
+    import sections.usability_feedback as uf_mod
+
+    assert hasattr(uf_mod, "render_usability_feedback")
+    import config as fresh_cfg
+
+    assert hasattr(fresh_cfg, "SUS_STATEMENTS")
+    assert len(fresh_cfg.WORKFLOW_SECTIONS) == 6
+
+
+
 
 
 

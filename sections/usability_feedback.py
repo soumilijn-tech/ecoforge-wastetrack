@@ -2,13 +2,37 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Callable
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+
+_PARENT_PATH = Path(__file__).resolve().parent.parent
+_PARENT_DIR = str(_PARENT_PATH)
+if _PARENT_DIR not in sys.path:
+    sys.path.insert(0, _PARENT_DIR)
+
+
+def _sync_parent_module(mod_name: str, required_attrs: tuple[str, ...]) -> None:
+    expected = (_PARENT_PATH / f"{mod_name}.py").resolve()
+    mod = importlib.import_module(mod_name)
+    mod_file = getattr(mod, "__file__", None)
+    if mod_file is None or Path(mod_file).resolve() != expected:
+        sys.modules.pop(mod_name, None)
+        importlib.import_module(mod_name)
+    elif not all(hasattr(mod, attr) for attr in required_attrs):
+        importlib.reload(mod)
+
+
+_sync_parent_module("config", ("FINDING_SEVERITIES", "SUS_STATEMENTS", "USABILITY_FINDING_SECTIONS", "V2_PRIORITIES"))
+_sync_parent_module("db", ("compute_sus_score", "insert_usability_finding", "insert_v2_improvement"))
+_sync_parent_module("report_utils", ("generate_usability_pdf_bytes",))
 
 from config import (
     FINDING_SEVERITIES,

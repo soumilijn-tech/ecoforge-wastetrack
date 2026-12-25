@@ -2,7 +2,54 @@
 
 from __future__ import annotations
 
+import importlib
+import sys
+from pathlib import Path
+
 import streamlit as st
+
+_ROOT_DIR = str(Path(__file__).resolve().parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+
+def _ensure_fresh_local_modules() -> None:
+    """Reload local submodules if Streamlit Cloud pulled code into a warm worker."""
+    root_path = Path(_ROOT_DIR).resolve()
+    reloaded = False
+
+    def _sync_mod(mod_name: str, required_attrs: tuple[str, ...]) -> None:
+        nonlocal reloaded
+        expected_file = (root_path / f"{mod_name}.py").resolve()
+        mod = importlib.import_module(mod_name)
+        mod_file = getattr(mod, "__file__", None)
+        wrong_origin = mod_file is None or Path(mod_file).resolve() != expected_file
+        if wrong_origin:
+            sys.modules.pop(mod_name, None)
+            importlib.import_module(mod_name)
+            reloaded = True
+        elif not all(hasattr(mod, attr) for attr in required_attrs):
+            importlib.reload(mod)
+            reloaded = True
+
+    _sync_mod("config", ("SUS_STATEMENTS", "FINDING_SEVERITIES", "V2_PRIORITIES", "WEIGHT_UNITS"))
+    _sync_mod("db", ("compute_sus_score", "insert_usability_finding", "insert_v2_improvement"))
+    _sync_mod("report_utils", ("generate_usability_pdf_bytes",))
+
+    if reloaded:
+        for mod_name in (
+            "sections.qr_scanner",
+            "sections.waste_weighing",
+            "sections.waste_recording",
+            "sections.waste_records",
+            "sections.supervisor_dashboard",
+            "sections.usability_feedback",
+        ):
+            if mod_name in sys.modules:
+                importlib.reload(sys.modules[mod_name])
+
+
+_ensure_fresh_local_modules()
 
 from config import (
     APP_NAME,
